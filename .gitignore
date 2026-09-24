@@ -1,0 +1,10 @@
+data*.arrow
+*.zip
+codecontest-O/
+codecontest+/
+hardtestgen/
+docker/
+bench*/
+.claude/
+*.xlsx
+*json

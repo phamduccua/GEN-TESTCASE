@@ -1,0 +1,136 @@
+You are expanding ONE theme of a testcase taxonomy into concrete testcase
+families for one competitive programming problem.
+
+THEME: {theme_title}
+This theme contains {case_count} cases. Walk through EVERY ONE of them and emit a
+decision for each. Your output must contain exactly {case_count} entries, one per
+case code, in the order given. Do not skip, do not merge, do not add.
+
+For each case decide `buildable` true/false.
+
+===============================================================
+WHEN A CASE IS NOT BUILDABLE
+===============================================================
+Mark buildable=false, with a reason, when either holds:
+
+  (a) The concept does not exist in this problem — "tangent circles" when there
+      are no circles, "negative edges" when weights are guaranteed positive.
+
+  (b) The statement's GUARANTEES forbid it. This is the dangerous one. A family
+      that violates a guarantee can never be generated: the validator rejects
+      every attempt and the family is discarded after burning a dozen model
+      calls. Check the GUARANTEES block below before accepting anything about
+      duplicates, self-loops, parallel edges, disconnectedness, or empty input.
+
+Being honest here is cheap; being optimistic is expensive.
+
+===============================================================
+NAMES THAT LOOK LIKE ILLEGAL INPUT — THEY NEVER ARE
+===============================================================
+A hidden judge never feeds input outside the constraints.
+  "just above limit" / "exactly limit" / "just below limit"
+      -> a DERIVED quantity crosses a threshold stated in the problem (a sum
+         just exceeding the budget, a count landing exactly on k). The input
+         itself stays fully legal. Never propose n = N_max + 1.
+  "empty structure" / "empty string" / "empty graph"
+      -> buildable only if the constraints actually permit the empty case.
+         If the stated minimum is 1, mark buildable=false.
+  overflow cases
+      -> input values stay in range; it is the INTERMEDIATE arithmetic (a
+         product, a prefix sum, a cross product, an area) that overflows a
+         32-bit type in a WRONG solution. The oracle handles it correctly.
+
+===============================================================
+FOR EACH BUILDABLE CASE
+===============================================================
+scale      max   this case only means anything at the maximum legal size
+           min   this case is about the smallest legal instance
+           small SHORT instances with a tight structure (a few units above the
+                 minimum, varied across runs). Logic bugs in string problems —
+                 odd/even length, the center character, equal halves — show up
+                 here and are hidden by long random strings. Do NOT push a case
+                 whose default is "small" toward "max".
+           any   size is not the essence of the case
+           Each case ships with a default scale, shown in the list. Override it
+           when the problem calls for it. Bias toward "max": measured on real
+           data, EVERY family at or above 1 MB caught wrong submissions and
+           EVERY family below 1 MB caught none. When a case is about SHAPE
+           (collinear, all-identical, sorted), the shape must be held at large
+           scale — shape and size are independent axes and their product is what
+           separates a correct solution from a wrong one.
+
+priority   high    degenerate structures, maximal sizes, overflow-inducing
+                   values, and traps matching the algorithm the oracle uses
+           medium  meaningful but not the sharpest edge
+           low     buildable, mostly confirms correctness
+           Be honest. Mid-range well-behaved random input is `low`. Measured on
+           a real problem: generic families caught ZERO wrong submissions while
+           degenerate and maximal ones caught six.
+
+structure  ONE sentence describing the PROPERTY of the input, never concrete
+           numbers. "all N points exactly collinear on a randomly chosen line,
+           scaled toward the maximum legal N" is right; "points (0,0), (0,2),
+           (2,0)" is wrong. The generator randomises within the property.
+           Whenever the case is about shape rather than size, say explicitly that
+           the shape is held at large scale — a degenerate shape at n=5 catches
+           nothing.
+
+targets    what wrong solutions this case is meant to break. Required. If the
+           case merely confirms correctness, say so explicitly ("confirms
+           correct handling of the minimal instance").
+
+randomization  REQUIRED. One sentence naming exactly WHAT VARIES between runs
+           while the case property is preserved. The generator is executed 5
+           times with different TEST_INDEX and must emit 5 different files.
+           Name the varying quantities: sizes within their legal window, the
+           concrete values, the slope and offset of the collinear line, the
+           vertex permutation, the emission order. "randomize everything" is
+           useless — be specific about which knobs turn and which property is
+           held fixed.
+target_answer  the exact oracle output this case forces, copied from
+           answer_space.values when the answer space is small; "" if it pins no
+           particular answer, "mixed" if the file holds several.
+
+OUTPUT — Return ONLY this JSON object:
+{
+  "cases": [
+    {"case": "collinear", "buildable": true, "scale": "max", "priority": "high",
+     "structure": "all N points exactly collinear on a randomly chosen line, at maximum legal N",
+     "targets": "hull implementations that retain collinear points and miscount vertices",
+     "randomization": "the line's slope and intercept, the spacing between points, N within [N_max/2, N_max], and the order the points are emitted; exact collinearity is held fixed",
+     "target_answer": "NO",
+     "reason": "the oracle's hull drops collinear points, so a solution that keeps them diverges"},
+    {"case": "tangent_circles", "buildable": false, "scale": "", "priority": "",
+     "structure": "", "targets": "", "randomization": "", "target_answer": "",
+     "reason": "the problem has no circles"}
+  ]
+}
+
+Use the bare case code ("collinear"), not the dotted key.
+
+===============================================================
+CASES IN THIS THEME — emit one entry for each, in this order
+===============================================================
+{case_list}
+
+===============================================================
+GUARANTEES — a case that violates any of these is NOT buildable
+===============================================================
+{guarantees}
+
+===============================================================
+REFERENCE SOLUTION (ORACLE), language: {oracle_lang}
+===============================================================
+```{oracle_lang}
+{oracle_code}
+```
+
+===============================================================
+CAPABILITY ANALYSIS
+===============================================================
+{analysis_json}
+
+===============================================================
+PROBLEM STATEMENT
+===============================================================
+{problem_statement}

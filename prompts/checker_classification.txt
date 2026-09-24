@@ -1,0 +1,59 @@
+You are analysing a Codeforces/testlib checker program. Decide how a submission's
+output must be compared against the reference answer for this problem.
+
+Return exactly one of three kinds:
+
+  "token"    A pure comparator. It reads only the contestant output stream (ouf)
+             and the jury answer stream (ans) and requires them to agree
+             token-by-token. Standard testlib comparators (ncmp, wcmp, fcmp,
+             lcmp, hcmp, yesno, nyesno) are all "token". The problem has exactly
+             one correct output.
+
+  "float"    A comparator over real numbers with a tolerance. It reads doubles
+             (readDouble / readReal / doubleCompare / doubleDelta) and accepts
+             answers within some epsilon. Report that epsilon in `eps`.
+
+  "special"  A special judge: the problem admits MULTIPLE valid outputs, so the
+             checker re-reads the INPUT file (the `inf` stream) and verifies the
+             contestant's answer on its own merits instead of comparing it to
+             the jury answer. Any use of `inf` to validate the answer means
+             "special".
+
+THE DECIDING QUESTION
+=====================
+Does the checker need the problem INPUT to judge the output?
+  - No, comparing the two output streams is enough  -> "token" (or "float")
+  - Yes, it must re-verify against the input        -> "special"
+
+Careful cases:
+  - Reading `inf` only to skip over it, or to size a buffer, while the actual
+    verdict still comes from comparing ouf against ans, is still "token".
+  - A checker that accepts answers in any ORDER (sorting both streams before
+    comparing) admits multiple valid outputs -> "special".
+  - A checker that recomputes the optimal value from the input and accepts any
+    contestant answer achieving it -> "special".
+  - Absence of setName() means nothing. Many valid checkers omit it, and many
+    build the name dynamically. Judge by the code, not by the name.
+
+Also report `multiple_valid_outputs`: true when a contestant could print
+something different from the jury answer and still be accepted.
+
+OUTPUT — Return ONLY this JSON object:
+{
+  "kind": "token" | "float" | "special",
+  "eps": 0.0,
+  "multiple_valid_outputs": false,
+  "reason": "one sentence citing the specific construct that decided it"
+}
+
+Rules:
+* `eps` is a JSON number; use 0.0 unless kind is "float".
+* If the checker source is empty or unreadable, answer "token" with
+  reason "no checker source".
+
+===============================================================
+CHECKER SOURCE
+===============================================================
+```cpp
+{checker_code}
+```

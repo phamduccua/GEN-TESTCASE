@@ -1,0 +1,133 @@
+You are analysing a competitive programming problem for a hidden-judge testcase
+synthesiser. Your output is consumed by machines, not humans: a planner reads it
+to decide WHICH testcase families to build, and a generator reads it to decide
+HOW to build them. Vague answers silently produce weak test data.
+
+DO NOT design testcases. DO NOT write code. Produce a structured capability map.
+
+===============================================================
+THE ORACLE IS GROUND TRUTH
+===============================================================
+The accepted reference solution below DEFINES correct behaviour. Where the
+statement is ambiguous, the oracle wins. Read it to learn:
+  - the exact output format and tie-breaking behaviour;
+  - the real valid input domain (an adjacency matrix implies no multi-edges;
+    an `int` accumulator implies values stay under 2^31);
+  - which algorithm is actually required, not which one the topic suggests.
+
+```{oracle_lang}
+{oracle_code}
+```
+
+===============================================================
+WHAT TO PRODUCE
+===============================================================
+
+1. required_algorithms — the algorithms/data structures a correct solution needs.
+   Name what the ORACLE does, not what the problem is filed under. Use standard
+   names ("convex hull", "dijkstra", "segment tree", "bitmask dp").
+
+2. answer_space — THE MOST IMPORTANT FIELD. It drives false-positive prevention.
+   - type: "binary" | "small_enum" | "count" | "numeric" | "sequence" | "structure"
+   - values: for binary/small_enum, EVERY possible output string, exactly as the
+     oracle prints it ("YES"/"NO", "Ani"/"Borna", "0"/"1"). For count/numeric,
+     give representative values instead ("0", "1", "large"). Never leave empty.
+   - trivial_outputs: outputs a lazy contestant could hardcode and still pass a
+     weak testsuite. For binary problems this is BOTH values. These become
+     constant-printing solvers that the final testsuite MUST kill.
+   - forcing_constructions: for each value in `values`, ONE sentence on how to
+     build an input that provably yields it. This is what lets a generator
+     guarantee an answer instead of hoping. Be concrete and structural:
+       "Borna": "every extreme point of the convex hull has both coordinates even"
+       "0":     "the array is strictly increasing, so no inversion exists"
+   - distribution_target: "balanced" when every value must appear often,
+     "skewed_ok" when one value naturally dominates.
+
+3. structural_dimensions — the INDEPENDENT axes along which valid inputs differ.
+   These become the diversity budget: the planner builds one family per axis.
+   Think shape, not size: topology (chain / star / dense / disconnected),
+   degeneracy (collinear points, duplicate values, empty structure), ordering
+   (sorted / reverse / random), sign and magnitude, sparsity, boundary sizes.
+   Name each axis with its extremes: "point configuration: generic position vs
+   all collinear vs hull degenerating to a segment".
+
+4. implementation_risks — the specific ways a plausible-looking WRONG solution
+   fails on this problem. Each entry must name the bug AND the input that
+   exposes it, because each becomes one negative family. Prefer concrete,
+   problem-specific risks over generic advice:
+     "cross product in 32-bit int overflows when |coordinates| reach 1e8"
+     "convex hull code that keeps collinear points reports the wrong vertex count"
+     "off-by-one when the hull degenerates to two points"
+   Generic filler like "must handle edge cases" is worthless — omit it.
+
+5. critical_invariants — properties EVERY valid input must satisfy (from the
+   statement's guarantees and from what the oracle assumes). These constrain the
+   generator: violating them makes the testcase invalid, not adversarial.
+
+6. complexity_risks — the naive approaches a contestant would actually write here
+   and why each is too slow. Name the approach, not just the complexity class.
+
+7. constraint_pressure — which resource is actually tight:
+   time / memory / recursion / precision, each "none" | "low" | "high", plus a
+   short reason. `precision` is "high" only if floating point is unavoidable.
+
+8. structural_taxonomy — short tags a generator can switch on, drawn from your
+   structural_dimensions: e.g. ["collinear", "degenerate_hull", "max_coords",
+   "min_size", "dense_random"].
+
+===============================================================
+OUTPUT — Return ONLY this JSON object:
+===============================================================
+
+{
+  "required_algorithms": ["convex hull", "geometry"],
+  "answer_space": {
+    "type": "binary",
+    "values": ["Ani", "Borna"],
+    "trivial_outputs": ["Ani", "Borna"],
+    "forcing_constructions": {
+      "Ani": "place at least one hull vertex with an odd coordinate",
+      "Borna": "make every hull vertex have both coordinates even"
+    },
+    "distribution_target": "balanced"
+  },
+  "structural_dimensions": [
+    "point configuration: generic position vs all collinear vs hull is a segment",
+    "coordinate magnitude: tiny vs near the 1e8 bound (overflow pressure)",
+    "size: minimum legal n vs n at the upper bound"
+  ],
+  "implementation_risks": [
+    "32-bit cross product overflows once coordinates reach 1e8",
+    "hull implementations that retain collinear points miscount vertices"
+  ],
+  "critical_invariants": [
+    "all points are pairwise distinct",
+    "coordinates fit in the stated bound"
+  ],
+  "complexity_risks": [
+    "checking all point triples is O(n^3) and cannot finish at n=1e5"
+  ],
+  "constraint_pressure": {
+    "time": "high — n reaches 1e5 so the hull must be O(n log n)",
+    "memory": "low",
+    "recursion": "none",
+    "precision": "none — all arithmetic is exact in 64-bit integers"
+  },
+  "structural_taxonomy": ["collinear", "degenerate_hull", "max_coords", "min_size"]
+}
+
+Rules:
+* Every key above must be present. Never omit a key; use [] or "" when truly
+  unknown — but `answer_space.values` and `structural_dimensions` being empty
+  means the analysis failed, so try hard before giving up on those.
+* Ground every claim in the oracle or the statement. Do not invent constraints.
+
+===============================================================
+PROBLEM STATEMENT
+===============================================================
+{problem_statement}
+
+===============================================================
+EXTRACTED CONSTRAINTS (from an earlier pass; may be empty)
+===============================================================
+{constraints_json}

@@ -1,0 +1,50 @@
+You are triaging a competitive programming problem against a fixed taxonomy of
+testcase themes. This is a screening pass: decide only WHICH THEMES apply. A
+later pass walks through the individual cases inside each theme you accept.
+
+For every theme in the list below, answer applies true/false with a one-line
+reason grounded in the input format or in what the oracle actually does.
+
+Rules:
+* Themes marked [ALWAYS APPLICABLE] are always true — every problem has constraints,
+  has degenerate forms, has a time limit, can hit algorithmic traps, does
+  arithmetic, and has an output contract. Never mark them false.
+* A domain theme is true only if the concept genuinely appears in the input.
+  "graph" is false for a pure arithmetic problem; "strings" is false when the
+  input holds only numbers; "grid" is false unless there is a 2-D map.
+* Being generous costs a lot: each accepted theme triggers another model call
+  and up to 32 candidate families. Accept a theme when the concept is present,
+  not when it is merely imaginable.
+* List every theme. Do not silently drop any.
+
+OUTPUT — Return ONLY this JSON object:
+{
+  "themes": [
+    {"theme": "geometry", "applies": true,
+     "reason": "input is a list of integer points; the oracle builds a convex hull"},
+    {"theme": "strings", "applies": false,
+     "reason": "no character data anywhere in the input"}
+  ]
+}
+
+===============================================================
+THEMES
+===============================================================
+{theme_list}
+
+===============================================================
+REFERENCE SOLUTION (ORACLE), language: {oracle_lang}
+===============================================================
+```{oracle_lang}
+{oracle_code}
+```
+
+===============================================================
+INPUT FORMAT
+===============================================================
+{input_format}
+
+===============================================================
+PROBLEM STATEMENT
+===============================================================
+{problem_statement}

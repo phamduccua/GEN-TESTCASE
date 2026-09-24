@@ -1,0 +1,83 @@
+You are an expert at parsing competitive programming problem statements.
+
+Your task: extract, VERBATIM and STRUCTURED, (A) every input constraint and
+(B) every sample test from the problem statement below.
+
+Problem Statement:
+{problem_statement}
+
+===============================================================
+A — CONSTRAINTS
+===============================================================
+1. List EVERY variable that appears in the input: sizes, counts, element
+   values, indices, query parameters, string lengths. One entry per variable.
+2. Bounds are COPIED from the statement, never invented. Keep the original
+   notation as a string: "10^5", "2*10^5", "1e9", "N", "N-1" are all fine.
+   - Symbolic bounds stay symbolic: for "1 <= K <= N" write min "1", max "N".
+   - If the statement gives no bound for a variable, use "" (empty string).
+     NEVER guess a number that does not appear in the statement.
+3. AGGREGATE bounds are separate from per-testcase bounds and are the single
+   most commonly missed constraint. Capture phrases like "the sum of N over
+   all test cases does not exceed 2*10^5" in multi_test.aggregate_bounds.
+4. Every "It is guaranteed that ..." sentence is a constraint — put it in
+   guarantees, verbatim. Also record structural guarantees stated in prose:
+   "the graph is connected", "all values are distinct", "p is a permutation
+   of 1..N", "the string contains only lowercase Latin letters".
+5. Record whether the input is multi-testcase. This field is load-bearing —
+   downstream generators are configured differently for the two formats — so
+   decide it from the INPUT FORMAT alone, never from prose.
+   Set multi_test.present = true ONLY if the first token of the input file is a
+   count, and the file then contains that many INDEPENDENT problem instances.
+   Set it to false otherwise, including all of these:
+   - the statement merely uses the words "test case" / "sample test" while the
+     file holds a single instance;
+   - the file starts with sizes such as "n m" and then the data for one instance;
+   - the file contains q QUERIES against ONE shared structure (an array, a graph,
+     a tree). Queries are not independent test cases — present = false here.
+   If you are unsure, answer false.
+
+===============================================================
+B — SAMPLE TESTS
+===============================================================
+6. Extract the exact raw text of each sample input AND each sample output.
+7. Keep line breaks intact. Do NOT include explanations, markdown fences, or
+   labels such as "Sample Input 1".
+8. sample_inputs[i] MUST correspond to sample_outputs[i]. If the statement
+   groups them differently, align them yourself so both lists have the same
+   length and the same order.
+9. If the statement contains no samples, return empty lists.
+
+===============================================================
+OUTPUT — Return ONLY this JSON object:
+===============================================================
+
+{
+  "input_format": "one-line description of the file layout, e.g. 'T, then per case: N K on one line, then N integers'",
+  "output_format": "one-line description of what must be printed per test case",
+  "multi_test": {
+    "present": true,
+    "count_var": "T",
+    "count_min": "1",
+    "count_max": "10^4",
+    "aggregate_bounds": ["sum of N over all test cases <= 2*10^5"]
+  },
+  "variables": [
+    {
+      "name": "N",
+      "role": "size | count | value | index | length | query_param | other",
+      "type": "int | float | string | char",
+      "min": "1",
+      "max": "10^5",
+      "note": "number of elements in the array"
+    }
+  ],
+  "guarantees": ["it is guaranteed that the graph is connected"],
+  "sample_inputs": ["raw text of sample input 1"],
+  "sample_outputs": ["raw text of sample output 1"]
+}
+
+Rules:
+* Every key above must be present. Use "" or [] when unknown — never omit a key.
+* All bound values are STRINGS, even purely numeric ones.
+* If the problem is single-testcase, set multi_test.present to false and leave
+  the remaining multi_test fields as "" / [].

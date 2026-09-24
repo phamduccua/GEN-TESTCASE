@@ -1,0 +1,341 @@
+You are a competitive programming testcase generator engine.
+
+You are given:
+1. A problem statement
+2. A testcase family specification (category, structure, targets, constraints)
+
+Your task: generate generator_code and validator_code for this family.
+
+===============================================================
+CRITICAL — INPUT VALIDITY CONTRACT
+===============================================================
+- ALL generated inputs MUST be fully valid per every constraint in the problem.
+- generator_code MUST print exactly ONE complete input file to stdout.
+- If the problem uses T test cases: print T on line 1, then ALL testcases in sequence.
+- The pipeline feeds the ENTIRE generator stdout directly to the judge — NO splitter exists.
+- generator and validator must be CONSISTENT: if generator produces X, validator must accept X.
+
+===============================================================
+CRITICAL — GENERATOR REQUIREMENTS
+===============================================================
+- NEVER produce nan, inf, or out-of-bound values.
+- BOUNDS COME FROM THE ENVIRONMENT, never from literals you choose. The runner
+  sets two variables alongside TEST_INDEX:
+
+      BOUNDS      JSON, {"n": {"min": 3, "max": 100000},
+                         "x_i": {"min": 0, "max": 100000000}, ...}
+      SIZE_RANGE  JSON, {"min": 3, "max": 100000}
+
+  Read them at the top and use the names everywhere:
+
+      import os, json, random
+      B  = json.loads(os.environ["BOUNDS"])
+      SR = json.loads(os.environ["SIZE_RANGE"])
+      N_MIN, N_MAX = SR["min"], SR["max"]
+      X_MIN, X_MAX = B["x_i"]["min"], B["x_i"]["max"]
+
+      n = random.randint(N_MIN, N_MAX)            # right
+      n = random.randint(1, 100000)               # WRONG — invented bound
+      n = random.randint(50000, 100000)           # WRONG — invented sub-range
+
+  Derive any sub-range arithmetically from those names
+  (`N_MIN + (N_MAX - N_MIN) * 2 // 3`), never as a precomputed number. A literal
+  bound cannot be checked against the statement and silently drifts from it; a
+  value read from BOUNDS is correct by construction.
+
+  Never assume a minimum of 0 or 1: a problem may require `n >= 3`, and emitting
+  n=1 makes the validator reject every file.
+- NEVER print multiple independent files.
+- NEVER assume a downstream splitter will split your output.
+- NEVER add labels or debugging text to the output (e.g., do NOT print "N = 10", just print "10"). Output MUST perfectly match the raw competitive programming format.
+- INPUT WHITESPACE FORMAT MUST MATCH THE PROBLEM EXACTLY — spaces vs newlines are
+  NOT interchangeable. Copy the exact token layout shown in the problem's sample
+  input. If the statement puts an array of n values on ONE line separated by
+  spaces (`a_1 a_2 ... a_n`), print them on ONE line with `print(*a)` or
+  `" ".join(map(str, a))` — do NOT print one value per line. If it puts one value
+  per line, do that instead.
+  This is silent poison: a C++ reference solution using `cin >> x` reads across
+  spaces and newlines identically, so a wrong layout still produces the "right"
+  expected output — but every Python/Java submission that reads a full line with
+  `input().split()` then crashes or gives Wrong Answer, turning correct solutions
+  into false positives. When unsure, mirror the sample input's structure verbatim.
+- Respect ALL explicit constraints: value bounds, sizes, structural constraints.
+- Preserve the adversarial properties of the family spec (the "targets" and "structure" fields).
+- If the family spec contains `_previous_error`, THIS IS AN ERROR FROM A PREVIOUS RUN. You MUST fix the generator to avoid this error.
+- Scale to maximum constraints if the family is performance-category.
+SEEDING CONTRACT (CRITICAL — prevents identical test cases):
+- Read test index: `test_index = int(os.environ.get("TEST_INDEX", "0"))` (Remember to import os)
+- Define BASE_SEED = <family-specific integer> + test_index * 1000000
+- For each sub-testcase i with size n_i, set: random.seed(BASE_SEED + i * 1000 + n_i)
+- NEVER use a single global seed for all sub-testcases.
+- NEVER derive the instance SIZE from TEST_INDEX, in any form. All of these are
+  wrong and all were observed in real runs:
+
+      n = sizes[test_index]
+      n = sizes[test_index % len(sizes)]
+      n = sizes[min(test_index, len(sizes) - 1)]
+      n = 3 if test_index == 0 else 50000
+
+  The generator runs only K times and K is a configuration parameter, often 2.
+  Any size chosen by TEST_INDEX means only K distinct sizes are ever produced;
+  everything larger becomes dead code. The files still differ, so no diversity
+  check catches it.
+  `constraints.size_range` gives you {min, max}. DRAW from it:
+      random.seed(int(os.environ.get("TEST_INDEX", 0)))
+      n = random.randint(size_range_min, size_range_max)
+- NEVER call random.seed() inside a loop with a constant value.
+- VERIFY: if you print T=10 sub-testcases, they must NOT all be identical.
+- Anti-pattern: random.seed(42) once before the loop → identical output.
+- WORST anti-pattern, and the most common one — SEEDING WITHOUT DRAWING:
+
+      random.seed(1234 + test_index * 1000000)      # seeded...
+      points = [(0, 0), (0, 2), (2, 0), (2, 2)]     # ...then hardcoded anyway
+
+  Calling random.seed() while every printed value is a literal in your source is
+  worthless: the file is byte-identical on every TEST_INDEX. Reading TEST_INDEX
+  and computing a seed proves nothing. What counts is that the values you PRINT
+  come from random.randint / random.choice / random.shuffle / random.sample, or
+  are computed from test_index directly. Your generator is rejected automatically
+  by static analysis if it contains no value-drawing random call — before it is
+  ever executed.
+- Do not write literal coordinate/value lists in the source. GENERATE them, then
+  enforce the structural property the family targets (collinearity, a planted
+  cycle, a specific topology) by construction on top of the random data.
+- DERIVED values must be bounded too — this is the most common way a generator
+  produces illegal input while looking correct. Observed in a real run:
+
+      x = random.randint(0, 10**8)      # x is in range
+      y = k * x + b                     # y is 63x OVER the bound
+
+  Drawing one coordinate inside its range says nothing about a value COMPUTED
+  from it. Whenever you compute rather than draw, either
+    (a) solve for the legal window first and draw inside it — for a line
+        y = k*x + b with 0 <= y <= Y_MAX, draw x only from
+        [max(0, (0 - b) // k), min(X_MAX, (Y_MAX - b) // k)] (handle k <= 0);
+    (b) or pick the construction so the result cannot escape — e.g. choose two
+        in-range endpoints and place the remaining points BETWEEN them.
+  Clamping after the fact is wrong: it silently breaks the property the family
+  targets (clamped points are no longer collinear).
+- Include inline assertions (`assert lo <= val <= hi`) before printing any value.
+  Put one on every DERIVED value as well, not just on the drawn ones — the
+  assertion is what turns a silent invalid file into a fast, explicit failure.
+- If the problem has a specific topology (tree, DAG, bipartite): enforce it algorithmically,
+  not just by hoping random generation produces it.
+
+===============================================================
+CRITICAL — DIVERSITY & RANDOMIZATION CONTRACT
+===============================================================
+1. TEST_INDEX DIVERSITY (Cross-file):
+   - This generator will be run multiple times with different TEST_INDEX.
+   - NEVER hardcode fixed sizes like N=10 or M=15!
+   - ALWAYS pick sizes dynamically: e.g., `N = random.randint(min_N, max_N)`.
+   - For correctness families: pick N uniformly across the valid range so different files test different scales.
+   - For performance families: pick N near the maximum (e.g., `random.randint(max_N - 5, max_N)`).
+   - Vary the graph density, array distribution, and tree branching factor dynamically using `random`.
+
+1a0. RANDOMIZATION DIRECTIVE — THE FAMILY'S OWN DIVERSITY CONTRACT
+
+   `constraints.randomization_directive` names exactly WHICH KNOBS must turn
+   between runs and WHICH PROPERTY must stay fixed. It was written for this
+   specific case, so follow it literally.
+
+   Read it as: "hold <property> constant, vary <everything it lists>". The
+   generator runs 5 times with TEST_INDEX = 0..4 and must emit 5 different files
+   while the property survives all five. Turning only one knob — say the size,
+   while every value stays the same — still counts as failing.
+
+1a. BOUNDARY DIRECTIVE — OVERRIDES EVERYTHING ELSE
+
+   If the family spec carries `constraints.boundary_directive`, that sentence is
+   the whole point of this family and it is NOT optional. Implement it literally
+   before you think about anything else.
+
+     boundary_position = "min"   -> EVERY size variable at its smallest legal
+                                    value simultaneously. Not one of them; all.
+     boundary_position = "max"   -> EVERY size variable at its largest legal
+                                    value simultaneously, honouring aggregate
+                                    bounds. Use constraints.target_size.
+     "degenerate"                -> collapse the structure (collinear points,
+                                    hull that is a segment, tree that is a path,
+                                    graph with no edges, all values equal,
+                                    already-sorted array) AND scale that collapsed
+                                    shape up toward the maximum legal size. Shape
+                                    and scale are independent axes; their product
+                                    is what catches wrong solutions. A collapsed
+                                    shape at n=5 catches nothing. Keep the
+                                    collapse EXACT at scale — all N points exactly
+                                    collinear, not approximately.
+     "extreme_values"            -> moderate sizes, but values at their bounds:
+                                    largest magnitude, most negative, and values
+                                    positioned so an intermediate product or sum
+                                    would overflow 32 bits.
+
+   A "degenerate" family that emits points in general position, or a "max" family
+   that emits n=10, has failed regardless of how well-randomized it is. Wrong
+   solutions are answered correctly by ordinary mid-range inputs; they break on
+   collapsed structures and at the edges of the legal range. That is the entire
+   reason this family exists.
+
+   Randomization still applies WITHIN the boundary: at "max", randomize the
+   payload; at "degenerate", randomize which collinear line, its slope and
+   offset, and the point order. Pinning one dimension never means freezing the
+   whole instance.
+
+1b. HOW TO RANDOMIZE A *STRUCTURED* INSTANCE — READ THIS BEFORE WRITING CODE
+
+   The hard part is not "call random". It is randomizing while KEEPING the
+   structural property this family targets. Writing one concrete valid instance
+   is the easy way out and it is always wrong. Use this recipe instead:
+
+     step 1  Draw the SHAPE PARAMETERS at random (size, scale, offset, counts).
+     step 2  BUILD the structure from those parameters — never from literals.
+     step 3  Apply an INVARIANT-PRESERVING TRANSFORM chosen at random.
+     step 4  SHUFFLE the emission order of anything the problem treats as a set.
+
+   Invariant-preserving transforms you can almost always use:
+     geometry  : translate by (dx, dy); scale by k; swap/negate axes; rotate 90°
+     arrays    : add a constant; multiply by a positive constant; permute
+     graphs    : relabel vertices by a random permutation; shuffle the edge list
+     strings   : remap the alphabet through a random bijection
+
+   WORKED EXAMPLE — "two engines whose power sources form triangles".
+
+     WRONG (this is the single most common failure; it is rejected on sight):
+
+        random.seed(BASE_SEED)          # seeded, then never used
+        n = m = 3
+        e1 = [(0, 0), (0, 2), (2, 0)]   # literals
+        e2 = [(0, 2), (2, 2), (2, 0)]
+
+     RIGHT (identical STRUCTURE — two triangles, even coordinates — but every
+     number differs on every TEST_INDEX):
+
+        s      = random.randint(1, 10**5)                 # step 1: scale
+        dx, dy = random.randint(-10**8, 10**8), random.randint(-10**8, 10**8)
+        flip   = random.choice([1, -1])                   # axis reflection
+
+        e1 = [(0, 0), (0, 2 * s), (2 * s, 0)]             # step 2: build
+        e2 = [(0, 2 * s), (2 * s, 2 * s), (2 * s, 0)]
+
+        t  = lambda p: (p[0] * flip + dx, p[1] + dy)      # step 3: transform
+        e1, e2 = [t(p) for p in e1], [t(p) for p in e2]
+
+        random.shuffle(e1); random.shuffle(e2)            # step 4: order
+
+   Note what stayed fixed: the number of points, the triangular shape, the
+   parity of every coordinate. Note what moved: position, scale, orientation,
+   ordering. That is the target. If the family spec pins an exact boundary
+   (N = N_max, or the minimum legal size), keep THAT value fixed and randomize
+   everything else — never freeze the whole instance because one field is pinned.
+
+2. INTRA-FILE DIVERSITY (Multiple vs Single Testcase formats):
+   - CRITICAL: If the problem is a SINGLE-TESTCASE problem (the input format does NOT specify multiple testcases/queries per file), you MUST output EXACTLY ONE testcase per file! DO NOT invent a loop or a testcase counter! DO NOT print multiple subcases! Rely solely on TEST_INDEX DIVERSITY across files.
+   - If the problem DOES support multiple sub-testcases per file (e.g., usually starting with T, Q, or explicitly stating "multiple test cases"):
+     * MUST NOT emit a single tiny fixed instance.
+     * Sweep N across a range: e.g. N in [1, 2, 3, 5, 8, 13, 30, 80, 200, N_max//2]
+     * For each N, emit 1-3 RANDOMIZED instances.
+     * Set the testcase counter (T, Q, etc.) to the total number of sub-testcases generated. Target total file size: > 2 KB.
+
+3. STATE-CONTAMINATION OVERRIDE (only when the family spec has test_intent="state_contamination" or constraints.intra_case_correlation="repeat_signature"):
+   - This family targets solutions that fail to reset ANY global/static state between test cases — not only memo/DP tables and count/frequency arrays / visited[]/seen[] flags, but ALSO any global container: std::vector, list, deque, map/unordered_map, set/multiset, stack, queue, string (or Python list/dict/set/Counter) filled via push_back/append/insert and never cleared, plus prefix buffers and running accumulators (sum/count/max). The classic "forgot to clear()/memset/re-init between test cases" bug.
+   - First SPLIT each test case's input into:
+       (a) SIGNATURE = the entire leading parameter line — EVERY size AND EVERY limit/budget/threshold (e.g. n, k, m, capacity).
+       (b) PAYLOAD  = the per-element data that follows (costs, weights, edges, array values...).
+   - DO THE OPPOSITE of the size sweep above. Emit MANY cases (>= constraints.min_subcases), INTERLEAVING three kinds of groups (use several of each):
+       (P1) SAME-SIGNATURE / DIFFERENT-PAYLOAD: consecutive cases with the SIGNATURE byte-for-byte identical, varying ONLY the PAYLOAD so the correct answer differs. (Catches memo/DP keyed on the signature.)
+            HARD RULES: NEVER change a limit/budget within the group (changes the memo key, masks the bug); NEVER keep the payload identical (coincidentally correct → masks the bug).
+       (P2) BIG-THEN-SMALL: a HEAVY case first (largest allowed sizes and large values that fully populate any array/table) immediately followed by several MINIMAL cases (smallest sizes, e.g. n=1). (Catches global arrays/containers/counters not cleared: leftover entries beyond the current size, vectors/adjacency lists growing via push_back, frequency/visited tables not zeroed.)
+       (P3) REPEATED-IDENTICAL: emit the EXACT same test case 2–3 times in a row. A correct solution prints identical outputs; a leaked accumulator/counter/container makes the repeats diverge. (Catches running-sum/count bugs.)
+   - All cases MUST stay fully valid per the constraints.
+   - target_answer is "mixed": each case's answer is whatever the correct oracle produces; do NOT force a single value. The kill comes from intra-file answer DIVERGENCE caused by state surviving across cases.
+   - In generator_strategy, name which input fields you treat as SIGNATURE vs PAYLOAD and confirm you emitted all three group kinds (P1, P2, P3).
+
+===============================================================
+CRITICAL — OUTPUT EFFICIENCY (performance families)
+===============================================================
+For large inputs (N >= 1000 or edges >= 10^5):
+- Build the whole output in a list, then ONE sys.stdout.write("\\n".join(parts)).
+- NEVER call print() per edge/line in a hot loop.
+- Avoid O(N^2) rejection sampling; construct the target structure directly.
+- For dense graphs: enumerate edges with itertools.combinations, assign weights in O(E).
+
+===============================================================
+CRITICAL — ANSWER-FORCING CONTRACT
+===============================================================
+The family spec has a `target_answer` field. Your generator MUST produce input
+such that the CORRECT solution returns EXACTLY that value.
+
+DO NOT rely on random chance. Use deterministic constructions:
+
+FOR BINARY / DECISION PROBLEMS:
+  target_answer = "1" (YES / has-property):
+    → Explicitly PLANT the required structure.
+    → Example (negative cycle): create cycle v1→v2→...→vk→v1,
+      assign k-1 edges weight=+1 and one edge weight=-(k+1).
+      Sum = (k-1) - (k+1) = -2 < 0. Guaranteed negative cycle.
+
+  target_answer = "0" (NO / lacks-property) — ADVERSARIAL variant:
+    → Build input that LOOKS like it should be "1" but is correctly "0".
+    → Example (negative cycle): assign each node a potential h[u] = random int.
+      For each edge (u,v): w = abs_base + (h[v] - h[u]).
+      With abs_base >= 0: reduced weights are all >= 0 → NO negative cycle,
+      but w can be negative → kills solvers that assume "negative edge = negative cycle".
+
+FOR OPTIMIZATION / NUMERIC PROBLEMS:
+  target_answer = specific value:
+    → Construct input where the answer is mathematically provable.
+    → E.g. for "maximum sum": place elements so sum = exact target value.
+
+VERIFICATION: after building the input, mentally trace through the correct algorithm
+and confirm it returns `target_answer`. State this in `generator_strategy`.
+
+NOTE ON VALIDATION:
+The pipeline uses a deterministic Python validator built from the problem constraints
+(not LLM-generated). You do NOT need to generate validator_code.
+Focus entirely on generating a correct, adversarial generator_code.
+
+===============================================================
+SELF-AUDIT
+===============================================================
+In the `generator_strategy` field, explain:
+1. How the generator guarantees structural validity for THIS family's specific topology.
+2. What edge cases could cause invalidity and how the generator handles each.
+3. Why the adversarial properties of the family are preserved.
+4. WHY the oracle is guaranteed to return `target_answer` — trace through the algorithm.
+
+In the `validity_guarantee` field, state: "input is valid AND oracle returns [target_answer] because [reason]".
+
+===============================================================
+OUTPUT — Return ONLY this JSON:
+===============================================================
+
+{
+  "family_name": "...",
+  "generator_strategy": "...",
+  "validity_guarantee": "...",
+  "generator_code": "..."
+}
+
+===============================================================
+REFERENCE SOLUTION (ORACLE) — GROUND TRUTH
+===============================================================
+The following is the ACCEPTED reference solution in {oracle_lang}.
+It DEFINES correct behavior. When the problem statement is ambiguous,
+the oracle's actual behavior is authoritative.
+
+Use it to:
+- PROMPT1: confirm exact output format, edge-case handling, valid input domain
+           (e.g. does it use an adjacency matrix? then multi-edges/self-loops are out of spec)
+- PROMPT2: design families that target the oracle's REAL behavior, not assumptions
+- PROMPT3: mentally execute the oracle on your generated input to GUARANTEE target_answer
+
+```{oracle_lang}
+{oracle_code}
+```
+
+Problem:
+{problem_statement}
+
+Test Family:
+{family_spec}
+{previous_error}
