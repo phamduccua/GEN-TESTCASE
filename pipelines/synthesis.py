@@ -1,207 +1,238 @@
 """
-Giai đoạn 4 — Tổng hợp Bộ sinh (Generator Synthesis).
+Giai đoạn 4 — Tổng hợp Bộ sinh theo CHỦ ĐỀ (testlib).
 
-- synthesize_family() — PROMPT3: đặc tả họ kiểm thử → mã nguồn của bộ sinh (generator) và bộ kiểm định (validator).
-- run_generator() — thực thi bộ sinh trong môi trường hộp cát (sandbox), trả về đầu ra chuẩn (stdout).
+MỘT chủ đề taxonomy = MỘT generator C++ dùng testlib. Mỗi họ kiểm thử (case)
+trong chủ đề là một NHÁNH của chuỗi `if (type == "...") ... else if ...`, chọn
+bằng tham số dòng lệnh `-type`. Test được sinh bằng các lệnh cmd:
 
-Giai đoạn 4.3 — Tự kiểm định (Self-audit):
+    ./gen -type max_random -n 100000
+    ./gen -type all_equal -n 5 -v 7
 
-- Prompt family_synthesis yêu cầu mô hình giải thích các bảo đảm về tính hợp lệ (validity guarantees) trong trường validity_guarantee.
-Thông tin này được lưu cùng với từng trường hợp kiểm thử (testcase).
+testlib băm TOÀN BỘ argv làm seed, nên cùng một lệnh luôn cho cùng một test và
+hai lệnh khác nhau cho hai test khác nhau — tái lập được mà không cần biến môi
+trường TEST_INDEX như bộ sinh Python cũ. Cần thêm test cho một case thì chèn
+nhãn seed `r<k>` ngay sau tên chương trình (xem `with_seed_label`).
 
-Giai đoạn 0.3 — Hộp cát cho Bộ sinh (Generator sandbox):
-
-- Bộ sinh KHÔNG còn chạy local. Nó được gửi lên Judge0 (cùng máy chấm với oracle
-  và bài nộp) để cách ly hoàn toàn: mã do LLM sinh không đụng được vào file, mạng,
-  hay biến môi trường của máy chủ pipeline. Đổi lại là mỗi lần sinh tốn một vòng
-  khứ hồi HTTP thay vì vài mili-giây local.
+- render_theme_task()  — prompt cho Generator Agent của một chủ đề.
+- parse_commands()     — tách các dòng `./gen ...` thành danh sách tham số.
+- plan_type_commands() — chọn đúng K lệnh cho mỗi case (rải đều + nhãn seed).
+- run_commands()       — chạy generator trên máy chấm local, biên dịch MỘT lần.
+- save_theme_generator() / save_family_tests() — lưu tạo phẩm.
 """
 
-import re
 import json
+import re
+import shlex
+from dataclasses import dataclass
 from pathlib import Path
-from .llm import chat_json, render_prompt
-from .validation import ensure_entrypoint
-from .execution import run_solution, LANG
 
-# Trần THẬT của máy chấm mba.ptit.edu.vn: cpu_time_limit <= 15s, memory <= 512000 KB.
-# Vượt trần thì Judge0 TỪ CHỐI submission (HTTP 422) chứ không phải chạy rồi TLE —
-# tức generator hỏng 100%, không sinh được test nào. judge_client._clamp_limits kẹp
-# lại lần cuối, nhưng đặt đúng ngay từ đây để con số trong log khớp thực tế.
-GENERATOR_TIMEOUT_DEFAULT = 15  # seconds — bằng trần máy chấm
-GENERATOR_TIMEOUT_PERF = 15     # seconds — không thể xin hơn 15s
-STDOUT_SIZE_LIMIT = 200_000_000  # 200 MB
-ORACLE_PROMPT_LIMIT = 6000      # chars
+from .execution import run_testlib
+from .llm import render_prompt
 
-# Bộ nhớ cấp cho bộ sinh trên Judge0. Generator dựng cấu trúc lớn (đồ thị dày,
-# 10^5 điểm) nên cần rộng hơn mặc định 64MB — nhưng KHÔNG vượt 512000 KB.
-GENERATOR_MEMORY_KB = 512_000
-
-# Judge0 KHÔNG có trường biến môi trường, và stdout được ferry qua base64/HTTP với
-# trần kích thước — file lớn có thể bị CẮT CỤT âm thầm, làm expected_output sai mà
-# không báo gì. Preamble dưới đây (a) nạp TEST_INDEX/BOUNDS/SIZE_RANGE vào
-# os.environ trước khi generator chạy, và (b) đếm số byte generator thực sự ghi ra
-# stdout rồi in mốc đó ra stderr lúc kết thúc. So mốc này với số byte NHẬN được cho
-# phép phát hiện cắt cụt và BÁO LỖI TO thay vì âm thầm sinh dữ liệu hỏng.
-_GEN_MARKER = "__GEN_BYTES__="
-_GEN_INSTRUMENT = '''
-import sys as _sys, atexit as _atexit
-class _CountOut:
-    def __init__(self, real):
-        self._real = real
-        self.n = 0
-    def write(self, s):
-        self.n += len(s.encode("utf-8", "replace"))
-        return self._real.write(s)
-    def flush(self):
-        return self._real.flush()
-    def __getattr__(self, k):
-        return getattr(self._real, k)
-_sys.stdout = _CountOut(_sys.stdout)
-@_atexit.register
-def _emit_gen_bytes():
-    try:
-        _sys.stderr.write("\\n__GEN_BYTES__=%d\\n" % _sys.stdout.n)
-        _sys.stderr.flush()
-    except Exception:
-        pass
-'''
+GENERATOR_CPU_S = 15.0
+GENERATOR_MEMORY_KB = 1_024_000
+STDOUT_SIZE_LIMIT = 200_000_000     # 200 MB
+ORACLE_PROMPT_LIMIT = 6000          # ký tự
+MAX_ARGS_PER_COMMAND = 64
+_FORBIDDEN = set("|<>;&`$\"'\\")
+PROGRAM_NAMES = ("./gen", "gen", "./generator", "generator")
 
 
-def _env_preamble(env: dict | None) -> str:
-    """Nạp các biến môi trường thành os.environ trước khi generator chạy (Judge0
-    không có trường env). Giá trị là chuỗi nên {v!r} cho ra literal Python hợp lệ."""
-    lines = ["import os as _os"]
-    for k, v in (env or {}).items():
-        lines.append(f"_os.environ[{str(k)!r}] = {str(v)!r}")
-    return "\n".join(lines) + "\n"
+@dataclass
+class GenOutcome:
+    args: list[str]
+    ok: bool
+    stdout: str = ""
+    error: str = ""
 
-def run_generator(generator_code: str, timeout: int = GENERATOR_TIMEOUT_DEFAULT, env: dict = None) -> str:
-    """
-    Thực thi bộ sinh (generator) TRÊN JUDGE0 và trả về stdout.
+    @property
+    def command(self) -> str:
+        return "./gen " + " ".join(self.args)
 
-    Cách ly hoàn toàn: mã do LLM sinh chạy trong hộp cát của máy chấm, không đụng
-    được file/mạng/env của máy chủ pipeline. Biến TEST_INDEX/BOUNDS/SIZE_RANGE được
-    nạp qua preamble (Judge0 không có trường env).
 
-    BÁO LỖI TO khi Judge0 cắt cụt output lớn: generator tự đếm số byte ghi ra và in
-    mốc ra stderr; nếu số byte NHẬN được ít hơn thì raise thay vì trả về dữ liệu
-    thiếu — file input thiếu sẽ cho expected_output sai và làm hỏng cả benchmark.
+def type_id(name: str, used: set[str]) -> str:
+    """Tên case → id dùng cho `-type` (chữ thường, a-z0-9_), duy nhất trong chủ đề."""
+    base = re.sub(r"[^a-z0-9]+", "_", str(name).lower()).strip("_")[:40] or "case"
+    tid, k = base, 2
+    while tid in used:
+        tid, k = f"{base}_{k}", k + 1
+    used.add(tid)
+    return tid
 
-    Giữ nguyên định dạng thông báo lỗi ("exited with code" + traceback) để
-    `_error_signature`/`_is_python_traceback` ở main.py phân loại đúng.
-    """
-    body = ensure_entrypoint(generator_code)
-    full = _env_preamble(env) + _GEN_INSTRUMENT + "\n" + body
 
-    res = run_solution(full, LANG["python"], "",
-                       cpu_time_limit=float(timeout),
-                       memory_limit_kb=GENERATOR_MEMORY_KB,
-                       timeout=int(timeout) + 30)
-
-    status = res.get("status", "Unknown")
-    stderr = res.get("stderr", "") or ""
-
-    if status.startswith("Time Limit"):
-        raise RuntimeError(f"Generator timed out after {timeout}s (Judge0)")
-
-    if not res.get("ok", False):
-        # stderr chứa traceback Python với "line N" → _error_signature phân biệt
-        # được các crash khác dòng; cụm "exited with code" giữ để _is_python_traceback
-        # nhận đúng đây là generator crash chứ không phải validator từ chối.
-        raise RuntimeError(
-            f"Generator exited with code ({status}):\n{stderr[:500]}"
-        )
-
-    stdout = res.get("stdout", "")
-
-    # Chốt chống cắt cụt: mốc byte do generator tự in ra stderr phải khớp số byte
-    # stdout nhận được. Thiếu mốc = generator không kết thúc bình thường; nhận ít
-    # hơn = Judge0 đã cắt output.
-    m = re.search(r"__GEN_BYTES__=(\d+)", stderr)
-    if m is None:
-        raise RuntimeError(
-            "Generator finished without the end marker — output may be incomplete "
-            f"(Judge0 status: {status}).\nstderr: {stderr[:300]}"
-        )
-    expected = int(m.group(1))
-    got = len(stdout.encode("utf-8", errors="replace"))
-    if got + 8 < expected:          # dung sai 8 byte cho chênh lệch newline
-        raise RuntimeError(
-            f"Generator output TRUNCATED by Judge0: nhận {got} byte trong {expected} "
-            f"byte generator đã ghi. File input lớn vượt trần stdout của máy chấm — "
-            f"KHÔNG dùng được vì thiếu dữ liệu sẽ làm expected_output sai."
-        )
-
-    if not stdout.strip():
-        # Chỉ báo "stdout rỗng" thì mô hình sinh lại gần như y hệt: đo trên 1109_B,
-        # 9 lượt sửa liên tiếp đều ra 0 byte. Nói rõ các nguyên nhân thường gặp.
-        raise RuntimeError(
-            f"Generator produced EMPTY stdout (0 bytes) and exited normally — the "
-            f"program finished without ever printing the input. Common causes: "
-            f"(1) the print sits inside a branch or loop that never runs, e.g. a "
-            f"`while` that searches for a construction satisfying every constraint "
-            f"and gives up silently; (2) a construction whose length cannot fit in "
-            f"SIZE_RANGE, so the code skips printing; (3) an entry function defined "
-            f"but never called; (4) `return`/`sys.exit()` before printing. Build the "
-            f"instance DIRECTLY (no rejection loop without a fallback), clamp its "
-            f"size into the legal range, and ALWAYS print exactly one input.\n"
-            f"stderr: {stderr[:300]}\n"
-            f"--- code (first 400 chars) ---\n{generator_code[:400]}"
-        )
-
-    if got > STDOUT_SIZE_LIMIT:
-        raise RuntimeError(
-            f"Generator stdout exceeds {STDOUT_SIZE_LIMIT // 1_000_000} MB limit"
-        )
-
-    return stdout
-
-def synthesize_family(problem_statement: str, family_spec: dict, oracle_code: str = "", oracle_lang: str = "") -> dict:
-    """
-    PROMPT3: Đặc tả của một họ kiểm thử → {generator_code, validator_code, validity_guarantee}.
-
-    Trường validity_guarantee là kết quả tự kiểm định (self-audit) do mô hình sinh ra (Giai đoạn 4.3).
-    """
+def render_theme_task(problem_statement: str, theme: str, typed_specs: list[tuple[str, dict]],
+                      oracle_code: str, oracle_lang: str, validator_code: str,
+                      per_type: int, feedback: str = "") -> str:
+    """Prompt cho Generator Agent: một chủ đề, nhiều case, một generator."""
     if len(oracle_code) > ORACLE_PROMPT_LIMIT:
         oracle_code = oracle_code[:ORACLE_PROMPT_LIMIT] + "\n...[TRUNCATED]"
+    blocks = []
+    for tid, spec in typed_specs:
+        blocks.append(f"### -type {tid}\n```json\n"
+                      f"{json.dumps(spec, ensure_ascii=False, indent=2)}\n```")
+    return render_prompt(
+        "theme_generator",
+        problem_statement=problem_statement,
+        oracle_code=oracle_code or "(not provided)",
+        oracle_lang=oracle_lang or "unknown",
+        validator_cpp=validator_code or "(no validator — respect every constraint yourself)",
+        theme=theme,
+        types_block="\n\n".join(blocks),
+        per_type=str(per_type),
+        feedback=feedback,
+    )
 
-    previous_error = family_spec.pop("_previous_error", "")
 
-    prompt = render_prompt("family_synthesis",
-                           problem_statement=problem_statement,
-                           family_spec=json.dumps(family_spec, ensure_ascii=False, indent=2),
-                           oracle_code=oracle_code or "(not provided)",
-                           oracle_lang=oracle_lang or "unknown",
-                           previous_error=f"\n===============================================================\nCRITICAL: FIX PREVIOUS ERROR\n===============================================================\nYour previous generator code failed with this error:\n\n{previous_error}\n\nYou MUST analyze this error and modify your generator code to fix it.\n" if previous_error else "")
-    result = chat_json(prompt)
+def parse_commands(text: str) -> tuple[list[list[str]], list[str]]:
+    """
+    Tách các dòng `./gen -type x -n 10` thành danh sách tham số.
 
-    result["generator_code"] = result.get("generator_code", "")
-    # validator_code không còn được LLM sinh ra; thay vào đó được xây dựng theo cách tất định (deterministically) bởi validator_builder.
-    result.pop("validator_code", None)
+    Trả (lệnh hợp lệ, lỗi từng dòng bị loại). Ký tự shell bị cấm vì lệnh không
+    chạy qua shell — thấy `>` hay `|` nghĩa là LLM hiểu sai định dạng, nên báo lại
+    thay vì âm thầm xử lý.
+    """
+    commands, errors, seen = [], [], set()
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith(("#", "//")):
+            continue
+        if any(c in _FORBIDDEN for c in line):
+            errors.append(f"`{line}`: shell characters (| < > ; & ` $ quotes) are not allowed")
+            continue
+        parts = shlex.split(line)
+        if not parts or parts[0] not in PROGRAM_NAMES:
+            errors.append(f"`{line}`: a command must start with ./gen")
+            continue
+        args = parts[1:]
+        if len(args) > MAX_ARGS_PER_COMMAND:
+            errors.append(f"`{line}`: too many arguments")
+            continue
+        if tuple(args) in seen:
+            errors.append(f"`{line}`: duplicate of an earlier command (it would produce the same test)")
+            continue
+        seen.add(tuple(args))
+        commands.append(args)
+    return commands, errors
 
-    return result
 
-def save_synthesis_multi(gen_result: dict, family_dir: Path,
-                         spec: dict, inputs: list[str], outputs: list[str]) -> None:
-    """Lưu trữ bền vững (persist) tất cả các hiện vật (artefacts) của một họ kiểm thử đã được sinh."""
+def command_type(args: list[str]) -> str | None:
+    """Giá trị của `-type` trong một lệnh (chấp nhận cả `-type=x`)."""
+    for i, a in enumerate(args):
+        if a in ("-type", "--type") and i + 1 < len(args):
+            return args[i + 1]
+        if a.startswith(("-type=", "--type=")):
+            return a.split("=", 1)[1]
+    return None
+
+
+def with_seed_label(args: list[str], rep: int) -> list[str]:
+    """
+    Cùng lệnh, seed khác. Nhãn `r<k>` chèn NGAY SAU tên chương trình: testlib bỏ
+    qua token không có '-' ở đó, còn nối vào CUỐI thì nó có thể bị hiểu là giá
+    trị của cờ đứng trước (`-big r1` → big="r1").
+    """
+    return list(args) if rep == 0 else [f"r{rep}", *args]
+
+
+def evenly_spaced(n: int, k: int) -> list[int]:
+    """k chỉ số rải đều trên [0, n) — giữ cả lệnh đầu (nhỏ) lẫn lệnh cuối (lớn)."""
+    if k >= n:
+        return list(range(n))
+    if k == 1:
+        return [n - 1]
+    return sorted({round(i * (n - 1) / (k - 1)) for i in range(k)})
+
+
+def plan_type_commands(commands: list[list[str]], k: int) -> list[list[str]]:
+    """
+    Đúng K lệnh cho một case. Dư thì chọn rải đều (LLM xếp nhỏ → lớn, cắt đầu
+    sẽ mất các test lớn); thiếu thì lặp lại các lệnh với nhãn seed mới.
+    """
+    if not commands:
+        return []
+    if len(commands) >= k:
+        return [commands[i] for i in evenly_spaced(len(commands), k)]
+    planned = list(commands)
+    rep = 1
+    while len(planned) < k:
+        for c in commands:
+            if len(planned) >= k:
+                break
+            planned.append(with_seed_label(c, rep))
+        rep += 1
+    return planned
+
+
+def run_commands(generator_code: str, args_list: list[list[str]]) -> tuple[str | None, list[GenOutcome]]:
+    """
+    Chạy generator với từng bộ tham số trên máy chấm local (biên dịch MỘT lần).
+    Trả (lỗi biên dịch | None, kết quả từng lệnh).
+    """
+    if not args_list:
+        return None, []
+    res = run_testlib(generator_code, args_list=args_list,
+                      cpu_time_limit=GENERATOR_CPU_S, memory_limit_kb=GENERATOR_MEMORY_KB)
+    if not res["compile_ok"]:
+        return res["compile_output"] or "compile failed", []
+
+    outcomes = []
+    for args, r in zip(args_list, res["results"]):
+        out = r.get("stdout", "") or ""
+        if not r.get("ok"):
+            status = r.get("status", "?")
+            detail = (r.get("stderr") or "").strip()[:600]
+            outcomes.append(GenOutcome(args, False, error=f"{status}: {detail}"))
+        elif not out.strip():
+            outcomes.append(GenOutcome(args, False, error="the generator printed nothing"))
+        elif len(out.encode("utf-8", "replace")) > STDOUT_SIZE_LIMIT:
+            outcomes.append(GenOutcome(args, False,
+                                       error=f"output exceeds {STDOUT_SIZE_LIMIT // 1_000_000} MB"))
+        else:
+            outcomes.append(GenOutcome(args, True, stdout=out))
+    return None, outcomes
+
+
+def excerpt(text: str, limit: int = 400) -> str:
+    return text if len(text) <= limit else text[:limit] + "\n...(truncated)"
+
+
+def save_theme_generator(theme_dir: Path, generator_code: str,
+                         commands_by_type: dict[str, list[list[str]]], analysis: str = "") -> None:
+    """`<chủ đề>/_generator.cpp` + `<chủ đề>/commands.txt` (lệnh THỰC SỰ dùng, theo case)."""
+    theme_dir.mkdir(parents=True, exist_ok=True)
+    (theme_dir / "_generator.cpp").write_text(generator_code, encoding="utf-8", newline="\n")
+    lines = []
+    for tid, cmds in commands_by_type.items():
+        lines.append(f"# -type {tid}")
+        lines += ["./gen " + " ".join(c) for c in cmds]
+    (theme_dir / "commands.txt").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    if analysis:
+        (theme_dir / "_analysis.txt").write_text(analysis, encoding="utf-8", newline="\n")
+
+
+def save_family_tests(family_dir: Path, spec: dict, tid: str, commands: list[list[str]],
+                      inputs: list[str], outputs: list[str]) -> None:
+    """
+    Lưu test của MỘT case: input_i.txt + _audit.json (spec, lệnh sinh, băm output oracle).
+
+    KHÔNG ghi output_i.txt: đáp án lúc chấm là output đa số của pool S+ (giao thức
+    đồng thuận), output oracle không được dùng — ghi ra chỉ tốn ổ (~20% dung lượng
+    bộ test). Giữ băm token để đối chiếu oracle với đa số S+ khi phân tích.
+    """
+    from .consensus import token_digest
     family_dir.mkdir(parents=True, exist_ok=True)
-    for i, (inp, out) in enumerate(zip(inputs, outputs)):
-        # newline="": giữ nguyên "\n" — mặc định Windows ghi "\r\n", và input()
-        # của Python trong container Linux sẽ giữ lại "\r" (xem run_dataset_tests).
+    for i, inp in enumerate(inputs[:len(outputs)]):
+        # newline="": giữ nguyên LF — mặc định Windows ghi CRLF, và input()
+        # của Python trong container Linux sẽ giữ lại CR (xem run_dataset_tests).
         (family_dir / f"input_{i}.txt").write_text(inp, encoding="utf-8", newline="")
-        (family_dir / f"output_{i}.txt").write_text(out, encoding="utf-8", newline="")
-
-    gen_code = gen_result.get("generator_code", "")
-    if gen_code:
-        (family_dir / "_generator.py").write_text(gen_code, encoding="utf-8")
-
     audit = {
         "family_spec": spec,
-        "family_name": gen_result.get("family_name", spec.get("name", "")),
-        "generator_strategy": gen_result.get("generator_strategy", ""),
-        "validity_guarantee": gen_result.get("validity_guarantee", ""),
+        "family_name": spec.get("name", ""),
+        "generator": "../_generator.cpp",
+        "type": tid,
+        "commands": ["./gen " + " ".join(c) for c in commands],
+        "oracle_outputs": [{"digest": token_digest(o), "bytes": len(o.encode("utf-8"))}
+                           for o in outputs],
     }
     (family_dir / "_audit.json").write_text(
-        json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+        json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")

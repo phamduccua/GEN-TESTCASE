@@ -81,7 +81,9 @@ def select_themes(problem_statement: str, oracle_code: str, oracle_lang: str,
         # Hỏng thì vẫn còn các chủ đề luôn áp dụng — kém hơn nhưng không rỗng.
         return sorted(ALWAYS_APPLICABLE), []
 
-    decisions = raw.get("themes") or []
+    # Cùng phòng hờ như expand_theme: LLM có thể trả thẳng mảng thay vì {"themes": [...]}.
+    decisions = raw if isinstance(raw, list) else (raw.get("themes") or raw.get("data") or [])
+    decisions = [t for t in decisions if isinstance(t, dict)]
     on = {str(t.get("theme", "")).strip() for t in decisions if t.get("applies")}
     on = (on & set(THEMES)) | set(ALWAYS_APPLICABLE)
     return sorted(on), decisions
@@ -123,7 +125,12 @@ def expand_theme(theme: str, problem_statement: str, capability: dict,
     # lặng; giữ lại vì đây là phán đoán có căn cứ (đã đọc đề + guarantees), và
     # bước tiêm bù family biên phải tôn trọng nó thay vì ghi đè.
     rejected: list[dict] = []
-    for item in raw.get("cases") or []:
+    # LLM đôi khi trả thẳng MẢNG case thay vì {"cases": [...]} (1090_J, 16/10/2026:
+    # AttributeError 'list'.get làm cả bài thành generation_failed) → chấp nhận cả hai.
+    items = raw if isinstance(raw, list) else (raw.get("cases") or raw.get("data") or [])
+    for item in items:
+        if not isinstance(item, dict):
+            continue
         code = str(item.get("case", "")).strip()
         if code not in valid:
             continue
@@ -158,6 +165,7 @@ def select_cases(problem_statement: str, capability: dict, oracle_code: str = ""
 
     Trả về {themes, cases, report}. Không bao giờ ném exception.
     """
+    import contextvars
     from concurrent.futures import ThreadPoolExecutor
 
     guarantees = (constraints or {}).get("guarantees") or []
@@ -167,10 +175,12 @@ def select_cases(problem_statement: str, capability: dict, oracle_code: str = ""
     themes_on, decisions = select_themes(problem_statement, oracle_code,
                                          oracle_lang, constraints)
 
+    # Mỗi luồng chạy trong bản sao ngữ cảnh của bên gọi — giữ đích ghi token (llm.py).
+    ctx = contextvars.copy_context()
     with ThreadPoolExecutor(max_workers=max(1, min(workers, 4))) as ex:
         batches = list(ex.map(
-            lambda t: expand_theme(t, problem_statement, capability,
-                                   oracle_code, oracle_lang, guarantee_block),
+            lambda t: ctx.copy().run(expand_theme, t, problem_statement, capability,
+                                     oracle_code, oracle_lang, guarantee_block),
             themes_on))
 
     valid_keys = all_case_keys()

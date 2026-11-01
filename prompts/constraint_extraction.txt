@@ -23,6 +23,21 @@ A — CONSTRAINTS
    guarantees, verbatim. Also record structural guarantees stated in prose:
    "the graph is connected", "all values are distinct", "p is a permutation
    of 1..N", "the string contains only lowercase Latin letters".
+4b. ANSWER guarantees are different from input guarantees: some statements promise
+   a bound on the OUTPUT, e.g. "It is guaranteed that if Natasha can make a flight,
+   then it takes no more than 10^9 tons of fuel" or "it is guaranteed that the answer
+   does not exceed 10^18". Put each such promise in answer_bounds — the generator
+   must never produce an input whose correct answer breaks it. Rules:
+   - Only promises the statement makes EXPLICITLY about the printed answer. Never
+     derive a bound yourself, and never list "print the answer modulo M" (that is an
+     instruction, not a guarantee).
+   - Only list a bound that holds for EVERY number the output contains. If the
+     output also prints other numbers (indices, counts, a list of values) that the
+     bound does not cover, do NOT list it.
+   - min/max are copied like variable bounds ("10^9", "1e18"); use "" for no bound.
+   - exempt: special printed values that are outside the bound by design, e.g. "-1"
+     printed when there is no solution.
+   - If the statement makes no such promise, answer_bounds is [].
 5. Record whether the input is multi-testcase. This field is load-bearing —
    downstream generators are configured differently for the two formats — so
    decide it from the INPUT FORMAT alone, never from prose.
@@ -72,6 +87,10 @@ OUTPUT — Return ONLY this JSON object:
     }
   ],
   "guarantees": ["it is guaranteed that the graph is connected"],
+  "answer_bounds": [
+    {"min": "", "max": "10^9", "exempt": ["-1"],
+     "quote": "it is guaranteed that ... takes no more than 10^9 tons of fuel"}
+  ],
   "sample_inputs": ["raw text of sample input 1"],
   "sample_outputs": ["raw text of sample output 1"]
 }

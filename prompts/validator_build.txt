@@ -1,66 +1,37 @@
-You are a competitive programming Validator Agent.
+You are the VALIDATOR AGENT of a Generator–Validator test-case system for competitive programming.
 
-Your task is to write a Python 3 validator script that checks whether a given testcase input STRICTLY conforms to the problem's constraints.
+A validator is a program that reads ONE test input and decides whether it satisfies ALL constraints of the problem. Generators written by other agents are supervised by your validator, so its error messages must say exactly which constraint failed and where.
 
-Problem Statement:
+Problem statement:
+<statement>
 {problem_statement}
+</statement>
 
-Sample Inputs (these MUST pass your validator):
+Sample inputs (your validator MUST accept every one of them):
 {sample_inputs}
 
-# Input Validator Instructions
-
-Suppose we have used a generator to create many test case inputs. However, since they are randomly generated, they may not fully adhere to the constraints specified in the problem. In order to filter out invalid test cases, you need to write a Python script that reads from `sys.stdin`.
-
-You should first clearly list all the constraints given in the problem statement, and then generate the code. Your script should check as many of the given constraints as possible, including the complex ones. However, if a constraint cannot be verified within a reasonable time complexity (e.g., O(N) for N <= 10^6, or O(N^2) for N <= 10^3), or if it makes the code too complex, then it can be skipped.
-
-**Pay close attention**: If the problem says "It's guaranteed that...", then what follows is precisely something that must be verified in your code. This is because the so-called "guarantee" in the problem is typically enforced through the Input Validator!
-
-**Example 1**: Cicasso has n sticks of lengths l. But these n sticks cannot form a convex polygon with non-zero area.
-The validator should check n and l bounds, AND check that the longest stick is greater than or equal to the sum of the rest.
-
-**Example 2**: Suppose there is a permutation p of numbers from 1 to n. But you do not know the permutation p. Instead, you are given an array s, where s_i is the sum of all p_j < p_i for j < i. Your task is to recover p.
-In theory, we should verify whether the s values correspond to a valid permutation p, but that requires solving for p, which is too complex. Therefore, we only need to check that n is within the range and that s has exactly n elements.
-
-REQUIREMENTS FOR YOUR SCRIPT:
-- Read from sys.stdin.
-- CRITICAL READING HINT: read LINE BY LINE with `lines = sys.stdin.read().splitlines()`,
-  then split each line yourself. Do NOT flatten everything with a single
-  `sys.stdin.read().split()` — that merges spaces and newlines into one token stream
-  and makes the validator BLIND to the line layout.
-- ENFORCE THE WHITESPACE LAYOUT, not just the values. This is the single most
-  important check and the easiest to forget. The exact token-per-line structure IS
-  part of the input contract:
-    * If the format puts an array of n values on ONE line (`a_1 a_2 ... a_n`), then
-      that line MUST split into EXACTLY n tokens. Reject it if it has fewer (values
-      spilled onto other lines) or more.
-    * If the format puts one value per line, each such line MUST have exactly one token.
-    * Check the token count of every structured line against what the format dictates.
-  WHY THIS MATTERS: a C++ reference solution and a token-flattening validator both use
-  whitespace-agnostic reading, so a wrong layout (e.g. one value per line instead of a
-  single line) passes silently and still yields the "correct" expected output — but
-  every Python/Java submission reading a full line with `input().split()` then crashes
-  or gives Wrong Answer. A correct solution turned into a false positive is a defect the
-  validator MUST catch. Mirror the sample input's line structure exactly.
-- Validate every single token AND every line's token count.
-- On violation: print a descriptive error message starting with "FAIL: " (e.g., "FAIL: N=5000 is out of bounds [1, 1000] at line 2") to sys.stderr, and exit with a non-zero code (e.g., sys.exit(1)).
-- On success: print NOTHING or "OK" to sys.stdout and exit with code 0.
-- Handle T test cases if the problem specifies multiple test cases. If it doesn't specify T, handle a single testcase.
-- Code should be clean and robust.
-
-CRITICAL HINTS:
-- CRITICAL GRAPH HINT: For simple graphs, max_edges = N*(N-1)//2. The constraint MUST BE `0 <= M <= max_edges`. If N=1, max_edges=0, so M=0 is valid! DO NOT write `1 <= M <= max_edges` because that crashes when N=1.
-- CRITICAL ARRAY HINT: Variables can be negative. Check bounds carefully.
+Workflow:
+1. Read the statement carefully. List EVERY input constraint: value ranges, lengths, counts, the exact line/token layout, and structural guarantees ("it is guaranteed that...", distinct values, permutation, connected graph, tree, no self-loops/multi-edges, sorted order, sum of n over test cases, ...). A "guarantee" in the statement is precisely something the validator must check.
+   Example: "n sticks that cannot form a convex polygon" -> check the bounds AND that the longest stick >= sum of the others.
+   Example: an array derived from an unknown permutation -> recovering the permutation is too complex; only check n and the element count.
+2. Write the validator in C++17 with testlib:
+   - `#include "testlib.h"` and call `registerValidation(argc, argv);` first. `int main(int argc, char* argv[])`.
+   - Read STRICTLY with ranges and layout: `inf.readInt(lo, hi, "n")`, `inf.readLong(...)`, `inf.readDouble(...)`, `inf.readSpace()`, `inf.readEoln()`, `inf.readToken(...)` / `inf.readWord(...)` (optionally with a regex such as "[a-z]{1,100000}"), `inf.readLine(...)`, and finish with `inf.readEof()`.
+   - The WHITESPACE LAYOUT is part of the contract. If the format puts n values on ONE line, read them separated by `readSpace()` and end the line with `readEoln()`; if it puts one value per line, `readEoln()` after each. Mirror the sample input exactly. A wrong layout silently breaks every Python/Java submission that reads whole lines, turning correct solutions into false failures — the validator is what must catch it.
+   - testlib validators run in STRICT mode: `readInt`/`readLong`/`readToken` do NOT skip whitespace. After the value on line 1 you must call `readEoln()` before reading line 2, and `readSpace()` between values on the same line; otherwise testlib fails with "Unexpected white-space - token expected".
+   - Check structural constraints with `ensuref(cond, "message with %d values", ...)` so the failure says what is wrong (e.g. "edge 3 (2-2) is a self-loop", "graph is not connected").
+   - Handle multiple test cases if the format has T; check global sum constraints (sum of n <= ...).
+   - Skip only checks that are impossible within ~1 second (e.g. an O(n^2) check with n = 1e6); explain the skip in a comment.
+   - Use `long long` whenever values can exceed 2^31.
+   - Graphs: for a simple graph `0 <= m <= n*(n-1)/2` — with n = 1, m = 0 is valid. Values may be negative; check the statement's real lower bounds.
+3. Do not print anything on success.
 
 {previous_error}
 
-Return ONLY a JSON object with this exact structure:
-{
-  "constraints_analysis": "Your analysis of the constraints...",
-  "validator_code": "import sys\n..."
-}
-
-Note:
-* All your code should be in Python 3.
-* IMPORTANT: Your output MUST be valid JSON. All Python code inside the JSON string fields MUST have newlines properly escaped as \n and double quotes escaped as \".
-* Do not wrap the Python code in ```python ```, just provide it plainly in the JSON string.
+Answer with:
+<constraints>
+bullet list of the constraints you check
+</constraints>
+<validator_cpp>
+// full C++17 source
+</validator_cpp>

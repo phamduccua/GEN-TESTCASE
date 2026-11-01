@@ -76,7 +76,10 @@ def check_target_matches(results: list[dict]) -> list[str]:
         target = str(r.get("target_answer", "")).strip()
         if not target or target == "mixed":
             continue
-        actual = normalize_output(r.get("oracle_output", ""))
+        raw = r.get("oracle_output", "")
+        if raw.startswith("<") and " bytes sha256:" in raw:
+            continue                      # output dài đã thay bằng băm — không so được
+        actual = normalize_output(raw)
         # For multi-test input the oracle output is T lines; check if all lines match target
         lines = [ln.strip() for ln in actual.splitlines() if ln.strip()]
         if not lines:

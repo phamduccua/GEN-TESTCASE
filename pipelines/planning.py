@@ -645,10 +645,10 @@ def compile_dsl(family: dict, capability: dict) -> dict:
             hi = min(hi, lo + 2)
             spec["constraints"]["size_range"] = {"min": lo, "max": hi}
             spec["constraints"]["size_directive"] = (
-                "This case is about the SMALLEST legal instance. Draw the size as "
-                "`n = random.randint(N_MIN, N_MIN + 2)` — N_MIN comes from the "
-                "statement, never assume 0 or 1. Randomise the VALUES fully even "
-                "though the size is pinned."
+                "This case is about the SMALLEST legal instance. Its commands pass "
+                "sizes from size_range only (N_MIN comes from the statement, never "
+                "assume 0 or 1). Randomise the VALUES with rnd even though the size "
+                "is pinned, so different commands give different tests."
             )
         elif family.get("scale") == "small":
             # Ngắn nhưng KHÔNG ghim ở cận dưới: lỗi logic bài chuỗi nằm ở cấu trúc
@@ -658,40 +658,35 @@ def compile_dsl(family: dict, capability: dict) -> dict:
             # `uguuguuguugu` (12 ký tự, chu kỳ 3 lặp 4 lần) — trần 8 không dựng nổi.
             hi = min(hi, max(lo + 11, 12))
             spec["constraints"]["size_range"] = {"min": lo, "max": hi}
-            # Hạ LUÔN cận trong var_bounds (được truyền vào bộ sinh qua env BOUNDS).
-            # Để nguyên thì bộ sinh thấy hai nguồn mâu thuẫn: dựng chuỗi ngắn theo
-            # size_range nhưng rút n theo BOUNDS — đo trên 1043_G: s dài 3, n=160523,
+            # Hạ LUÔN cận trong var_bounds (bộ sinh đọc nó trong spec). Để nguyên
+            # thì bộ sinh thấy hai nguồn mâu thuẫn: dựng chuỗi ngắn theo
+            # size_range nhưng rút n theo var_bounds — đo trên 1043_G: s dài 3, n=160523,
             # validator từ chối 5 lần và family bị bỏ.
             for b in (spec["constraints"].get("var_bounds") or {}).values():
                 # min=None là "không trích được cận dưới" (1109_B: n có max 5000,
-                # min None) — vẫn phải hạ cận trên, nếu không BOUNDS lại cho n tới 5000.
+                # min None) — vẫn phải hạ cận trên, nếu không var_bounds lại cho n tới 5000.
                 if b.get("max") is not None and b["max"] > hi \
                         and (b.get("min") is None or b["min"] <= hi):
                     b["max"] = hi
             spec["constraints"]["size_directive"] = (
-                "This case is about SHORT instances with a tight structure. Draw the "
-                "size as `n = random.randint(N_MIN, N_MAX)` using the small size_range "
-                "given — never push toward a large size. Choose the structure first "
-                "(parity of the length, which position differs, which alphabet), then "
-                "build the instance of that size. Vary the structure across runs."
+                "This case is about SHORT instances with a tight structure. Its "
+                "commands use sizes inside the small size_range only — never push "
+                "toward a large size. Choose the structure first (parity of the "
+                "length, which position differs, which alphabet), then build the "
+                "instance of that size. Vary the structure across commands."
             )
         else:
             spec["constraints"]["size_range"] = {"min": lo, "max": hi}
-            # Mã mẫu KHÔNG chứa số nào cả — chỉ tên hằng. Mọi số cứng trong mẫu
-            # đều bị copy nguyên văn, kể cả khi nó là số dẫn xuất như hi*2//3;
-            # dùng tên hằng thì mọi phép rút buộc phải quy về cận đã khai báo,
-            # và kiểm tra được bằng mắt lẫn bằng máy.
+            # Kích thước nằm trong LỆNH (`-n 100000`), không giấu trong nhánh:
+            # nhìn commands.txt là biết mỗi test lớn cỡ nào, và validator chặn
+            # mọi giá trị vượt cận của đề.
             spec["constraints"]["size_directive"] = (
-                "Draw the instance size at RANDOM on every run — never derive it "
-                "from TEST_INDEX, which seeds the RNG and nothing else. Cover the "
-                "WHOLE legal range but weight the draw toward the top, because "
-                "small instances rarely separate a correct solution from a wrong "
-                "one. Use exactly this pattern, with NO numeric literals:\n"
-                "    if random.random() < 0.7:\n"
-                "        n = random.randint(N_MIN + (N_MAX - N_MIN) * 2 // 3, N_MAX)\n"
-                "    else:\n"
-                "        n = random.randint(N_MIN, N_MAX)\n"
-                "Both branches must remain reachable; N_MIN must stay possible."
+                "Spread the commands of this case over the WHOLE size_range, but "
+                "weight them toward the top (about two thirds of the commands in "
+                "the upper third, including the maximum), because small instances "
+                "rarely separate a correct solution from a wrong one. Keep at least "
+                "one command near N_MIN. Pass the size as an option (e.g. -n) and "
+                "let the branch draw everything else with rnd."
             )
         if capability.get("multi_test_case"):
             spec["constraints"]["min_subcases"] = 15
@@ -703,8 +698,8 @@ def compile_dsl(family: dict, capability: dict) -> dict:
             spec["constraints"]["single_testcase_per_file"] = True
             spec["constraints"]["cross_file_size_directive"] = (
                 "This problem has ONE testcase per file. Do not print a testcase "
-                "counter and do not loop. Draw the instance size at random from "
-                "size_range on every run and randomize all values within the file."
+                "counter and do not loop. Different commands use different sizes "
+                "from size_range, and the branch randomizes all values with rnd."
             )
     else:
         # performance: nhắm thẳng vào bộ tham số làm oracle tốn nhiều việc nhất
@@ -729,9 +724,9 @@ def compile_dsl(family: dict, capability: dict) -> dict:
     if family.get("theme") == "strings":
         spec["constraints"]["string_length_directive"] = (
             "Build the string FIRST, then derive every length field from it "
-            "(n = len(s)). Never draw n and build the string separately. If the "
+            "(n = s.size()). Never draw n and build the string separately. If the "
             "construction overshoots the legal maximum, trim or rebuild so that "
-            "len(s) stays within var_bounds while keeping the structure."
+            "s.size() stays within var_bounds while keeping the structure."
         )
 
     # Bổ sung mục tiêu độ phức tạp kỳ vọng

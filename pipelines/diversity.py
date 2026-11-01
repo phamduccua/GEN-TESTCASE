@@ -1,9 +1,9 @@
 """
 Các chỉ số đa dạng của test.
 
-Trọng tâm hiện tại: phát hiện bộ sinh KHÔNG ngẫu nhiên. Mỗi họ kiểm thử chạy
-generator K lần với biến môi trường TEST_INDEX khác nhau; nếu generator phớt lờ
-TEST_INDEX và không dùng random thì cả K tệp giống hệt nhau. Khi đó ta trả tiền
+Trọng tâm hiện tại: phát hiện bộ sinh KHÔNG ngẫu nhiên. Mỗi họ kiểm thử (một
+nhánh `-type` của generator chủ đề) chạy K lệnh cmd khác nhau; nếu nhánh đó bỏ
+qua tham số và không rút số bằng rnd thì cả K tệp giống hệt nhau. Khi đó ta trả tiền
 judge cho K lần chấm nhưng chỉ thực sự có MỘT test, và bộ test tỏ ra đa dạng hơn
 thực tế rất nhiều.
 """
@@ -40,212 +40,6 @@ def variation_allowed(spec: dict | None) -> tuple[bool, str]:
     return False, "spec ghim đúng một cấu hình"
 
 
-# Các hàm của module random THỰC SỰ sinh ra giá trị. `seed` cố tình không nằm
-# trong danh sách: gieo hạt rồi không rút số nào là vô nghĩa — đó chính là kiểu
-# cargo cult hay gặp nhất ở generator do LLM sinh.
-_RANDOM_DRAWS = {
-    "random", "randint", "randrange", "uniform", "choice", "choices",
-    "shuffle", "sample", "gauss", "normalvariate", "getrandbits",
-    "triangular", "betavariate", "expovariate", "randbytes",
-}
-
-
-def static_randomness(generator_code: str) -> dict:
-    """
-    Phân tích TĨNH mã nguồn bộ sinh: nó có khả năng tạo ra đầu ra khác nhau không?
-
-    Rẻ hơn hẳn việc chạy K lần rồi so sánh, và bắt được đúng kiểu code sau:
-
-        random.seed(1234 + test_index * 1000000)   # gieo hạt
-        points = [(0, 0), (0, 2), (2, 0), (2, 2)]  # rồi hardcode toàn bộ
-
-    Một bộ sinh chỉ đa dạng được nếu nó HOẶC rút số ngẫu nhiên, HOẶC dùng
-    TEST_INDEX trực tiếp để lái dữ liệu (ví dụ `n = 10 + test_index`). Gieo hạt
-    mà không rút, hoặc đọc TEST_INDEX rồi bỏ đó, đều cho ra K tệp giống hệt nhau.
-
-    Trả về {deterministic, draws, seeds, uses_index, reason}.
-    """
-    import ast
-
-    try:
-        tree = ast.parse(generator_code)
-    except SyntaxError:
-        return {"deterministic": False, "draws": [], "seeds": False,
-                "uses_index": False, "reason": "không phân tích được cú pháp — bỏ qua"}
-
-    draws: set[str] = set()
-    seeds = False
-    assigns = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)]
-
-    # Bước 1: các biến bắt nguồn từ TEST_INDEX, lấy bao đóng bắc cầu.
-    # Bắc cầu là bắt buộc: `BASE_SEED = 1234 + test_index * 1000000` khiến
-    # BASE_SEED cũng là biến dẫn xuất, nếu không nhận ra thì lần dùng test_index
-    # ở dòng đó bị đếm nhầm thành "có dùng TEST_INDEX để lái dữ liệu".
-    index_vars: set[str] = set()
-    for _ in range(len(assigns) + 1):          # lặp tới khi bão hoà
-        grew = False
-        for node in assigns:
-            dump = ast.dump(node.value)
-            derived = ("TEST_INDEX" in dump
-                       or any(f"id='{v}'" in dump for v in index_vars))
-            if not derived:
-                continue
-            for tgt in node.targets:
-                if isinstance(tgt, ast.Name) and tgt.id not in index_vars:
-                    index_vars.add(tgt.id)
-                    grew = True
-        if not grew:
-            break
-
-    # Bước 2: các lời gọi random.* và vị trí seed
-    seed_calls: list[ast.Call] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        fn = node.func
-        name = fn.attr if isinstance(fn, ast.Attribute) else (
-            fn.id if isinstance(fn, ast.Name) else "")
-        if name == "seed":
-            seeds = True
-            seed_calls.append(node)
-        elif name in _RANDOM_DRAWS:
-            draws.add(name)
-
-    # Bước 3: biến dẫn xuất từ TEST_INDEX có thực sự lái dữ liệu không?
-    # Không tính hai chỗ: bên trong seed(...) và ở vế phải của phép gán tạo ra
-    # chính các biến dẫn xuất đó — cả hai đều chỉ là đường ống dẫn tới seed.
-    excluded = {id(n) for c in seed_calls for n in ast.walk(c)}
-    for node in assigns:
-        if any(isinstance(t, ast.Name) and t.id in index_vars for t in node.targets):
-            excluded |= {id(n) for n in ast.walk(node.value)}
-
-    uses_index = any(
-        isinstance(n, ast.Name) and n.id in index_vars
-        and isinstance(n.ctx, ast.Load) and id(n) not in excluded
-        for n in ast.walk(tree)
-    )
-
-    deterministic = not draws and not uses_index
-    if not deterministic:
-        reason = (f"dùng random.{sorted(draws)}" if draws
-                  else "dùng TEST_INDEX trực tiếp để lái dữ liệu")
-    elif seeds:
-        reason = ("gieo hạt random.seed() nhưng KHÔNG rút số ngẫu nhiên nào — "
-                  "toàn bộ dữ liệu hardcode")
-    elif index_vars:
-        reason = "đọc TEST_INDEX nhưng không dùng đến — toàn bộ dữ liệu hardcode"
-    else:
-        reason = "không có nguồn biến thiên nào — toàn bộ dữ liệu hardcode"
-
-    return {"deterministic": deterministic, "draws": sorted(draws),
-            "seeds": seeds, "uses_index": uses_index, "reason": reason}
-
-
-def indexes_by_test_index(generator_code: str) -> dict:
-    """
-    Bộ sinh có dùng TEST_INDEX làm CHỈ SỐ MẢNG không?
-
-    Mô-thức hay gặp và rất tai hại:
-
-        sizes = [1, 2, 8, 25, 75, 223, 659, 1946, 5743, 16946, 50000]
-        n = sizes[test_index]
-
-    Nhìn thì có vẻ hợp lý — "quét qua các kích thước" — nhưng bộ sinh chỉ chạy K
-    lần, và K là tham số cấu hình. Với K=2 thì chỉ `sizes[0]` và `sizes[1]` từng
-    được dùng: 9/11 mức, tính cả kích thước cực đại 50000, KHÔNG BAO GIỜ được
-    sinh. Toàn bộ ý nghĩa của size sweep bị vô hiệu, và không cổng nào khác phát
-    hiện được vì các tệp vẫn khác nhau hợp lệ.
-
-    TEST_INDEX chỉ nên dùng để gieo hạt. Kích thước phải được RÚT ngẫu nhiên.
-    """
-    import ast
-
-    try:
-        tree = ast.parse(generator_code)
-    except SyntaxError:
-        return {"indexes": False, "reason": "không phân tích được cú pháp"}
-
-    # Bao đóng bắc cầu các biến bắt nguồn từ TEST_INDEX (giống static_randomness)
-    assigns = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)]
-    index_vars: set[str] = set()
-    for _ in range(len(assigns) + 1):
-        grew = False
-        for node in assigns:
-            dump = ast.dump(node.value)
-            if "TEST_INDEX" in dump or any(f"id='{v}'" in dump for v in index_vars):
-                for tgt in node.targets:
-                    if isinstance(tgt, ast.Name) and tgt.id not in index_vars:
-                        index_vars.add(tgt.id)
-                        grew = True
-        if not grew:
-            break
-
-    hits: list[str] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Subscript):
-            continue
-        for sub in ast.walk(node.slice):
-            if isinstance(sub, ast.Name) and sub.id in index_vars:
-                base = node.value
-                name = base.id if isinstance(base, ast.Name) else "<biểu thức>"
-                hits.append(f"{name}[{sub.id}]")
-
-    return {
-        "indexes": bool(hits),
-        "hits": sorted(set(hits)),
-        "reason": (f"dùng TEST_INDEX làm chỉ số mảng: {', '.join(sorted(set(hits)))}"
-                   if hits else "không dùng TEST_INDEX làm chỉ số"),
-    }
-
-
-_RANGE_DRAWS = {"randint", "randrange", "uniform", "triangular"}
-
-
-def draws_use_literal_bounds(generator_code: str) -> dict:
-    """
-    Phép rút ngẫu nhiên nào đang dùng SỐ CỨNG làm cận thay vì hằng đã khai báo?
-
-        n = random.randint(1, 100000)      # cận bịa, không truy được về đề bài
-        n = random.randint(N_MIN, N_MAX)   # đúng
-
-    Chỉ báo khi CẢ HAI cận đều là số trần. Một cận là tên (kể cả biểu thức như
-    `N_MIN + (N_MAX - N_MIN) * 2 // 3`) thì coi như đã quy về hằng khai báo.
-
-    Số cứng nguy hiểm vì không kiểm chứng được: nó có thể khớp đề bài hôm nay và
-    lệch đi khi ràng buộc đổi, mà không cổng nào phát hiện. Đã quan sát cả hai
-    chiều lệch — `randint(1, ...)` khi đề đòi n>=3, và `randint(50000, ...)` làm
-    chết nửa dưới của miền.
-    """
-    import ast
-
-    try:
-        tree = ast.parse(generator_code)
-    except SyntaxError:
-        return {"literal_bounds": False, "hits": [], "reason": "không phân tích được cú pháp"}
-
-    hits: list[str] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        fn = node.func
-        name = fn.attr if isinstance(fn, ast.Attribute) else (
-            fn.id if isinstance(fn, ast.Name) else "")
-        if name not in _RANGE_DRAWS or len(node.args) < 2:
-            continue
-        lits = [a for a in node.args[:2]
-                if isinstance(a, ast.Constant) and isinstance(a.value, (int, float))]
-        if len(lits) == 2:
-            vals = ", ".join(str(a.value) for a in lits)
-            hits.append(f"random.{name}({vals})")
-
-    return {
-        "literal_bounds": bool(hits),
-        "hits": sorted(set(hits)),
-        "reason": (f"phép rút dùng cận số cứng: {', '.join(sorted(set(hits))[:4])}"
-                   if hits else "mọi phép rút đều quy về hằng đã khai báo"),
-    }
-
-
 def input_diversity(inputs: list[str], spec: dict | None = None) -> dict:
     """
     Đo mức đa dạng giữa K tệp đầu vào của cùng một họ kiểm thử.
@@ -280,7 +74,7 @@ def input_diversity(inputs: list[str], spec: dict | None = None) -> dict:
 
     if degenerate:
         reason = (f"cả {total} tệp giống hệt nhau trong khi {why} — "
-                  f"generator hardcode, không dùng TEST_INDEX")
+                  f"nhánh generator hardcode, bỏ qua tham số lệnh")
     elif cosmetic:
         reason = (f"{distinct}/{total} tệp khác byte nhưng chỉ là HOÁN VỊ của cùng "
                   f"một tập dữ liệu — chỉ xáo thứ tự, mọi giá trị đều tất định")

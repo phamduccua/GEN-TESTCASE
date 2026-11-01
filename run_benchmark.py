@@ -38,14 +38,16 @@ from pathlib import Path
 
 from main import generate_judge
 from pipelines.analysis import extract_constraints
+from pipelines.llm import infra_failures, set_usage_log, usage_summary
 from pipelines.benchmark import (
     Testcase, UNMEASURABLE, aggregate, confusion, judge_pool,
     sample_gate, save_json, verify_oracle, set_extra_unmeasurable,
 )
-from pipelines.dataset import Problem, Submission, load_problems
+from pipelines.dataset import Problem, Submission, load_problems, load_problems_by_id
 
 ROOT = Path(__file__).parent
-DEFAULT_XLSX = ROOT / "đata.xlsx"
+# Chế độ cũ (oracle chọn tay trong xlsx) — tệp đã chuyển sang ../code_paper_archive.
+DEFAULT_XLSX = ROOT.parent / "code_paper_archive" / "đata.xlsx"
 
 # Console Windows mặc định là cp1252 → mọi dòng log tiếng Việt sẽ ném
 # UnicodeEncodeError và giết cả lượt chạy. Ép UTF-8 ngay từ đầu.
@@ -57,7 +59,9 @@ for _stream in (sys.stdout, sys.stderr):
             pass
 
 DEFAULT_DATASET = ROOT
-DEFAULT_OUT = ROOT / "bench_out"
+DEFAULT_OUT = ROOT / "eval" / "ours"
+# Số bài hỏng LIÊN TIẾP cùng một loại lỗi thì coi là lỗi hệ thống và dừng.
+SYSTEMATIC_STREAK = 3
 
 
 # --------------------------------------------------------------------------- #
@@ -294,10 +298,19 @@ def run_problem_generate(problem: Problem, out_root: Path, args) -> dict:
     constraints = cached_constraints(problem, out_root)
     test_dir.mkdir(parents=True, exist_ok=True)
     save_json(constraints, test_dir / "constraints.json")
+    # Ghi token MỌI lời gọi LLM của bài này (trích ràng buộc ở trên có thể đã lấy từ
+    # cache — đúng, vì cache dùng chung giữa các lượt nên không tốn thêm).
+    set_usage_log(test_dir / "_llm_usage.jsonl")
 
     s_in = (constraints.get("sample_inputs") or [""])[0]
     s_out = (constraints.get("sample_outputs") or [""])[0]
-    record["oracle_check"] = verify_oracle(problem, s_in, s_out)
+    if getattr(args, "manifest", ""):
+        # Oracle đã được build_pools kiểm trên test mẫu tách TẤT ĐỊNH từ đề. Kiểm lại
+        # bằng test mẫu do LLM trích ở đây sẽ loại oan bài khi LLM trích sai (1003_A),
+        # và bài bị loại không để lại dấu → biến mất khỏi đánh giá của ours.
+        record["oracle_check"] = {"status": "ok", "note": "đã kiểm ở build_pools.py"}
+    else:
+        record["oracle_check"] = verify_oracle(problem, s_in, s_out)
     if record["oracle_check"]["status"] in ("mismatch", "error"):
         record["status"] = "oracle_unverified"
         return record
@@ -341,14 +354,46 @@ def run_problem_generate(problem: Problem, out_root: Path, args) -> dict:
             "complexity": (summary.get("capability", {})
                            .get("complexity_expectations", {}).get("expected")),
         }
+    except MemoryError:
+        # Lỗi TÀI NGUYÊN của máy: không đánh dấu, xoá thư mục → lượt sau sinh lại.
+        set_usage_log(None)
+        shutil.rmtree(test_dir, ignore_errors=True)
+        record["status"] = "resource_error"
+        record["error"] = "MemoryError — sẽ sinh lại ở lượt chạy sau"
+        return record
     except Exception as e:
+        if fails := infra_failures():
+            return _llm_unavailable(record, test_dir, fails)
         record["status"] = "generation_failed"
         record["error"] = f"{type(e).__name__}: {e}"[:500]
         record["traceback"] = traceback.format_exc()[-2000:]
+        record["llm_usage"] = usage_summary(test_dir / "_llm_usage.jsonl")
+        set_usage_log(None)
+        # Vẫn ghi dấu: lượt chạy lại không đốt LLM vào bài đã hỏng. Đánh giá đồng
+        # thuận tính bài này là bộ test RỖNG (không bỏ bài — bỏ là ưu ái phương pháp).
+        save_json(record, test_dir / "_generation.json")
         return record
 
+    if fails := infra_failures():
+        return _llm_unavailable(record, test_dir, fails)
+    record["llm_usage"] = usage_summary(test_dir / "_llm_usage.jsonl")
+    set_usage_log(None)
     # Đánh dấu đã sinh xong ra đĩa để pha chấm độc lập biết mà xử lý.
     save_json(record, test_dir / "_generation.json")
+    return record
+
+
+def _llm_unavailable(record: dict, test_dir: Path, fails: list[str]) -> dict:
+    """
+    Lỗi HẠ TẦNG LLM trong lúc sinh bài này → KHÔNG ghi dấu, xoá thư mục: bài sẽ
+    được sinh lại từ đầu ở lượt sau. Ghi dấu ở đây sẽ biến lỗi hạ tầng thành "phương
+    pháp thất bại" (bộ test rỗng) trong đánh giá.
+    """
+    set_usage_log(None)
+    shutil.rmtree(test_dir, ignore_errors=True)
+    record["status"] = "llm_unavailable"
+    record["error"] = fails[0]
+    record["n_infra_failures"] = len(fails)
     return record
 
 
@@ -606,8 +651,19 @@ def main(argv=None) -> int:
                          "(tính EXCLUDED thay vì FP). Bài nộp SAI bị RE vẫn tính TP "
                          "bình thường. Dùng để bỏ FP giả do test bẩn (Python/Java vỡ "
                          "vì lỗi định dạng) mà KHÔNG mất TP thật.")
+    ap.add_argument("--manifest", default="",
+                    help="eval/manifest.json (build_pools.py): lấy bài + oracle tự chọn từ đây "
+                         "thay vì đata.xlsx. Dùng với --phase generate --out eval/ours; chấm "
+                         "bằng run_consensus_eval.py")
+    ap.add_argument("--results-file", default="results.json",
+                    help="tên tệp tổng hợp trong --out (mỗi tiến trình sinh song song một tệp riêng)")
     ap.add_argument("--quiet", dest="verbose", action="store_false", default=True)
     args = ap.parse_args(argv)
+
+    if args.manifest and args.eval_during_generation:
+        # Pha sinh mà thấy lời giải của dataset là rò rỉ đúng kiểu CodeContests-O:
+        # bộ test được tối ưu trên chính tập dùng để đánh giá.
+        ap.error("--manifest không đi cùng --eval-during-generation (rò rỉ pool đánh giá)")
 
     # Áp cấu hình loại-trừ trước khi chấm bất kỳ bài nào.
     if args.exclude_nzec:
@@ -617,10 +673,19 @@ def main(argv=None) -> int:
 
     out_root = Path(args.out)
     out_root.mkdir(parents=True, exist_ok=True)
-    results_path = out_root / "results.json"
+    results_path = out_root / args.results_file
 
     only = [x for x in args.ids.split(",") if x.strip()] or None
-    problems, missing = load_problems(args.xlsx, args.dataset, only_ids=only)
+    if args.manifest:
+        entries = json.loads(Path(args.manifest).read_text(encoding="utf-8"))["problems"]
+        if only:
+            entries = [e for e in entries if e["id"] in set(only)]
+        # Pha sinh không cần bài nộp: bỏ chúng để mỗi tiến trình khỏi giữ ~1.5 GB RAM.
+        problems, missing = load_problems_by_id(
+            args.dataset, [e["id"] for e in entries], {e["id"]: e["oracle"] for e in entries},
+            with_submissions=args.phase != "generate")
+    else:
+        problems, missing = load_problems(args.xlsx, args.dataset, only_ids=only)
 
     # KHÔNG cắt theo --limit ở đây. Cắt trước khi lọc bài hỏng thì "--limit 5"
     # nghĩa là "lấy 5 bài rồi vứt bớt", và thực tế đã ra 2 bài dùng được: 1 thiếu
@@ -700,6 +765,7 @@ def main(argv=None) -> int:
                  else "chỉ CHẤM trên test đã sinh sẵn") + " ***")
 
     per_problem: list[dict] = []
+    streak: list[tuple[str, str]] = []               # các bài sinh hỏng liên tiếp
     for i, problem in enumerate(problems, 1):
         result_path = out_root / problem.id / "result.json"
         gen_marker = out_root / problem.id / "_generation.json"
@@ -738,6 +804,28 @@ def main(argv=None) -> int:
             save_json(rec, out_root / problem.id / "result.json")
 
         per_problem.append(rec)
+        if rec.get("status") == "llm_unavailable":
+            # LLM hỏng thì bài sau cũng hỏng — dừng hẳn thay vì quét hết danh sách.
+            print(f"\n[DỪNG] LLM không dùng được: {rec['error']}\n"
+                  f"Sửa kết nối/token LLM rồi chạy lại — bài này sẽ được sinh lại từ đầu.")
+            save_json({"aggregate": aggregate(per_problem), "problems": per_problem}, results_path)
+            return 3
+        # Nhiều bài LIÊN TIẾP hỏng cùng MỘT loại lỗi gần như chắc chắn là lỗi của
+        # pipeline/hạ tầng (vd endpoint đổi định dạng phản hồi), không phải của bài.
+        # Gỡ dấu các bài đó (sinh lại sau khi sửa) và dừng — nếu không, một lỗi hệ
+        # thống sẽ âm thầm biến cả nghìn bài thành "bộ test rỗng" của phương pháp.
+        if rec.get("status") == "generation_failed":
+            streak.append((problem.id, rec.get("error", "").split(":")[0]))
+            if len(streak) >= SYSTEMATIC_STREAK and len({e for _, e in streak[-SYSTEMATIC_STREAK:]}) == 1:
+                for pid, _ in streak[-SYSTEMATIC_STREAK:]:
+                    shutil.rmtree(out_root / pid, ignore_errors=True)
+                print(f"\n[DỪNG] {SYSTEMATIC_STREAK} bài liên tiếp hỏng cùng lỗi "
+                      f"{streak[-1][1]} — nghi lỗi hệ thống, đã gỡ dấu để sinh lại. "
+                      f"Xem lỗi: {rec.get('error', '')[:200]}")
+                save_json({"aggregate": aggregate(per_problem), "problems": per_problem}, results_path)
+                return 4
+        else:
+            streak.clear()
         if rec.get("status") == "ok":
             c = rec["confusion"]
             print(f"  → TP={c['TP']} TN={c['TN']} FP={c['FP']} FN={c['FN']}"

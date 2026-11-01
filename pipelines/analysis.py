@@ -206,7 +206,7 @@ def extract_constraints(problem_statement: str) -> dict:
     """
     empty = {
         "input_format": "", "output_format": "",
-        "multi_test": {}, "variables": [], "guarantees": [],
+        "multi_test": {}, "variables": [], "guarantees": [], "answer_bounds": [],
         "sample_inputs": [], "sample_outputs": [],
     }
     try:
@@ -219,6 +219,55 @@ def extract_constraints(problem_statement: str) -> dict:
     for key, default in empty.items():
         result.setdefault(key, default)
     return result
+
+
+_NUM_TOKEN = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
+
+
+def parse_bound(text) -> float | None:
+    """ "10^9", "1e18", "2*10^5", "2·10^{9}", "1 000 000" → số; không hiểu → None."""
+    if text is None:
+        return None
+    t = str(text).strip().replace("{", "").replace("}", "").replace(" ", "").replace(",", "")
+    t = t.replace("·", "*").replace("×", "*").replace(r"\cdot", "*").replace(r"\times", "*")
+    if not t:
+        return None
+    m = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\*?10\^([+-]?\d+)", t)
+    if m:
+        return float(m.group(1)) * 10.0 ** int(m.group(2))
+    m = re.fullmatch(r"([+-]?)10\^([+-]?\d+)", t)
+    if m:
+        return (-1 if m.group(1) == "-" else 1) * 10.0 ** int(m.group(2))
+    try:
+        return float(t)
+    except ValueError:
+        return None
+
+
+def answer_bound_violation(output: str, bounds: list[dict]) -> str | None:
+    """
+    Output của oracle vi phạm cam kết về ĐÁP ÁN của đề (answer_bounds trong
+    constraints) → mô tả lỗi; không vi phạm / không có cam kết → None.
+
+    1011_C: đề cam kết nhiên liệu ≤ 10^9 nhưng test sinh ra có đáp án ~10^38 → các
+    lời giải đúng bất đồng (in số khổng lồ hoặc -1) và test vô giá trị. Validator chỉ
+    kiểm INPUT nên không bắt được — phải kiểm output của oracle.
+    """
+    for b in bounds or []:
+        lo, hi = parse_bound(b.get("min")), parse_bound(b.get("max"))
+        if lo is None and hi is None:
+            continue
+        exempt = {str(x).strip() for x in b.get("exempt") or []}
+        for tok in output.split():
+            if tok in exempt or not _NUM_TOKEN.match(tok):
+                continue
+            v = float(tok)
+            if (hi is not None and v > hi * (1 + 1e-9)) or (lo is not None and v < lo - 1e-9 * abs(lo)):
+                return (f"the correct answer for this input is {tok[:40]}, but the statement "
+                        f"guarantees it lies within [{b.get('min') or '-inf'}, {b.get('max') or 'inf'}]"
+                        + (f" (\"{str(b.get('quote'))[:120]}\")" if b.get("quote") else "")
+                        + " — such an input is not allowed")
+    return None
 
 
 def analyze_capability(

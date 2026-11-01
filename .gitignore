@@ -3,8 +3,34 @@ data*.arrow
 codecontest-O/
 codecontest+/
 hardtestgen/
-docker/
 bench*/
 .claude/
 *.xlsx
-*json
+# Dataset metadata belongs with the local Arrow shards.
+/dataset_info.json
+/state.json
+
+# All experiment outputs and local run configuration (any format).
+/eval/
+
+# vòng feedback (bài tập trên lớp, không thuộc paper)
+feedback_class/
+
+# Local environments, secrets and generated artifacts
+.venv/
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.pytest_tmp*/
+.ruff_cache/
+.idea/
+cache/
+*.log
+*.log.*
+*.pid
+*.stackdump
+.coverage
+htmlcov/

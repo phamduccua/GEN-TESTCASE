@@ -343,7 +343,7 @@ def fallback_from_table(problem_statement: str, reason: str = "") -> dict:
         "ops_per_second": 1e8,
         "oracle_complexity": {},
         "accepted": [],
-        "tle": [{"label": t, "formula": "", "verdict": "tle"} for t in tle],
+        "tle": [{"label": t, "formula": "", "est_ops_str": "?", "verdict": "tle"} for t in tle],
         "borderline": [],
         "stress_target": {"n": n_max},
         "confidence": 0.3,

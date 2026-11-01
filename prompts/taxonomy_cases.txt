@@ -80,8 +80,9 @@ targets    what wrong solutions this case is meant to break. Required. If the
            correct handling of the minimal instance").
 
 randomization  REQUIRED. One sentence naming exactly WHAT VARIES between runs
-           while the case property is preserved. The generator is executed 5
-           times with different TEST_INDEX and must emit 5 different files.
+           while the case property is preserved. The case becomes one `-type`
+           branch of a testlib generator, run by several different command
+           lines, and every command must emit a different file.
            Name the varying quantities: sizes within their legal window, the
            concrete values, the slope and offset of the collinear line, the
            vertex permutation, the emission order. "randomize everything" is

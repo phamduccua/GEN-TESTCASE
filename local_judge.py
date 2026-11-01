@@ -1,9 +1,8 @@
 """
-Máy chấm CỤC BỘ chạy trong Docker — thay thế judge_client (Judge0).
+Máy chấm CỤC BỘ chạy trong Docker — máy chấm DUY NHẤT của pipeline.
 
-API giữ NGUYÊN như judge_client (`run_solution`, `run_batch`, `LANG`,
-`default_compiler_options`) nên chuyển đổi chỉ là đổi dòng import, không phải sửa
-pipeline.
+API: `run_solution`, `run_batch` (bài nộp/oracle), `run_program_batch`
+(generator/validator testlib, có `args_list`), `LANG`.
 
 Vì sao bỏ Judge0 PTIT:
   * trả HTTP 500 thân rỗng khi quá tải — hỏng hàng loạt bài nộp thành
@@ -27,11 +26,7 @@ Chuẩn bị (chạy MỘT lần). Phải mount các thư mục test (xem MOUNTS
 Kiểm tra:
     python local_judge.py --selftest
 
-Dùng trong pipeline: đổi
-    from judge_client import run_solution, run_batch, LANG
-thành
-    from local_judge import run_solution, run_batch, LANG
-(hoặc đặt env USE_LOCAL_JUDGE=1 — xem pipelines/execution.py).
+Pipeline luôn dùng module này (pipelines/execution.py) — không còn máy chấm qua API.
 """
 
 from __future__ import annotations
@@ -53,20 +48,14 @@ RUNNER = "/opt/runner/runner.py"
 # dữ liệu nằm yên một chỗ, kernel đọc thẳng vào tiến trình con.
 _ROOT = os.path.dirname(os.path.abspath(__file__))
 
-# NHIỀU thư mục được mount, mỗi cái một điểm gắn riêng trong container:
-#   bench_out          -> /data           (test tự sinh)
-#   bench_out_dataset  -> /data_dataset   (baseline contest+)
-#   bench_hardtestgen  -> /data_hardtest  (baseline HardTestGen)
-# Không mount cả repo để tránh phơi mã nguồn (kể cả API key trong pipelines/llm.py)
-# cho code submission. Thêm thư mục khác qua env TCGEN_EXTRA_MOUNT="host:container".
+# Chỉ mount eval/ (mọi bộ test: ours, baseline, test mẫu — xem docs/evaluation.md).
+# Không mount cả repo để tránh phơi mã nguồn cho code submission. Thêm thư mục
+# khác qua env TCGEN_EXTRA_MOUNT="host:container".
 MOUNTS: list[tuple[str, str]] = [
-    (os.path.join(_ROOT, "bench_out"), "/data"),
-    (os.path.join(_ROOT, "bench_out_dataset"), "/data_dataset"),
-    (os.path.join(_ROOT, "bench_hardtestgen"), "/data_hardtest"),
-    (os.path.join(_ROOT, "bench_codecontest_o"), "/data_cco"),
+    (os.path.join(_ROOT, "eval"), "/data_eval"),
 ]
 if _extra := os.getenv("TCGEN_EXTRA_MOUNT"):
-    _h, _, _c = _extra.partition(":")
+    _h, _, _c = _extra.rpartition(":")
     if _h and _c:
         MOUNTS.append((os.path.abspath(_h), _c))
 
@@ -196,7 +185,9 @@ def run_batch(code: str, language_id: int, stdins: list[str],
               timeout: int = 600,
               stdin_paths: list[str] | None = None,
               expected_paths: list[str] | None = None,
-              stop_on_fail: bool = False) -> list[dict]:
+              stop_on_fail: bool = False,
+              digest: bool = False,
+              stdout_return_cap: int | None = None) -> list[dict]:
     """
     Chấm MỘT bài nộp trên NHIỀU đầu vào — biên dịch một lần, chạy cả loạt.
 
@@ -208,6 +199,10 @@ def run_batch(code: str, language_id: int, stdins: list[str],
     nhét hàng trăm MB test vào JSON cho mỗi bài nộp. Kèm `expected_paths` +
     `stop_on_fail=True` thì runner tự so đáp án và DỪNG ở test sai đầu tiên, nên
     lời giải sai không phải chạy hết cả loạt.
+
+    `digest=True` thêm "digest" (sha256 của output chuẩn hoá token) vào mỗi kết
+    quả; kèm `stdout_return_cap` thì stdout dài hơn ngưỡng không được gửi về. Đánh
+    giá đồng thuận cần output của MỌI lần chạy, nên phải so bằng digest.
     """
     n = len(stdin_paths) if stdin_paths else len(stdins)
     if not n:
@@ -221,6 +216,8 @@ def run_batch(code: str, language_id: int, stdins: list[str],
         "cpu_time_limit": min(float(cpu_time_limit), MAX_CPU_TIME_LIMIT),
         "memory_limit_kb": min(int(memory_limit_kb), MAX_MEMORY_LIMIT_KB),
         "compiler_options": opts,
+        "digest": digest,
+        "stdout_return_cap": stdout_return_cap,
     }
 
     # Đổi sang đường dẫn container; chỉ cần MỘT file nằm ngoài vùng mount là phải
@@ -259,30 +256,60 @@ def run_solution(code: str, language_id: int, stdin: str,
     return out[0] if out else _err_results("không có kết quả", 1)[0]
 
 
-def run_program(code: str, language: str = "python", stdin: str = "",
-                env: dict | None = None, cpu_time_limit: float = 30.0,
-                memory_limit_kb: int = 1_024_000, timeout: int = 300) -> dict:
+def run_program_batch(code: str, language: str = "cpp",
+                      stdins: list[str] | None = None,
+                      args_list: list[list[str]] | None = None,
+                      env: dict | None = None, cpu_time_limit: float = 30.0,
+                      memory_limit_kb: int = 1_024_000, timeout: int = 900) -> dict:
     """
-    Chạy generator hoặc validator trong container.
+    Chạy generator hoặc validator testlib trong container — BIÊN DỊCH MỘT LẦN,
+    chạy N lần.
 
-    Khác `run_solution` ở hai điểm generator/validator cần:
-      * truyền được BIẾN MÔI TRƯỜNG (TEST_INDEX / BOUNDS / SIZE_RANGE);
+    Khác `run_solution` ở những điểm generator/validator cần:
+      * `args_list` — tham số dòng lệnh cho TỪNG lần chạy. Generator testlib được
+        điều khiển bằng lệnh kiểu `./gen -type max -n 100000`, và testlib băm
+        toàn bộ argv làm seed nên cùng lệnh luôn ra cùng test;
+      * testlib.h có sẵn trong ảnh (không có trên máy chấm ngoài);
       * giới hạn rộng hơn, vì generator dựng cấu trúc lớn và output có thể hàng
         trăm MB — thứ mà máy chấm ngoài không cho qua.
+
+    Số lần chạy = len(stdins) hoặc len(args_list). Trả
+    {"compile_ok", "compile_output", "results": [...]} (results cùng thứ tự).
     """
+    n = len(stdins or []) or len(args_list or []) or 1
     job = {
         "language": language,
         "source": code,
-        "stdins": [stdin],
         "cpu_time_limit": min(float(cpu_time_limit), MAX_CPU_TIME_LIMIT),
         "memory_limit_kb": min(int(memory_limit_kb), MAX_MEMORY_LIMIT_KB),
         "env": env or {},
     }
+    if stdins:
+        job["stdins"] = list(stdins)
+    if args_list:
+        job["args_list"] = [[str(a) for a in args] for args in args_list]
     resp = _exec_job(job, timeout)
     if "_error" in resp:
-        return _err_results(resp["_error"], 1)[0]
-    results = resp.get("results") or _err_results("runner không trả kết quả", 1)
-    return results[0]
+        return {"compile_ok": False, "compile_output": resp["_error"],
+                "results": _err_results(resp["_error"], n)}
+    results = resp.get("results") or []
+    if len(results) < n:
+        results += _err_results("runner trả thiếu kết quả", n - len(results))
+    return {"compile_ok": bool(resp.get("compile_ok")),
+            "compile_output": resp.get("compile_output", ""),
+            "results": results[:n]}
+
+
+def run_program(code: str, language: str = "python", stdin: str = "",
+                env: dict | None = None, cpu_time_limit: float = 30.0,
+                memory_limit_kb: int = 1_024_000, timeout: int = 300,
+                args: list[str] | None = None) -> dict:
+    """Chạy generator hoặc validator MỘT lần (bọc run_program_batch)."""
+    res = run_program_batch(code, language, stdins=[stdin],
+                            args_list=[args] if args else None, env=env,
+                            cpu_time_limit=cpu_time_limit,
+                            memory_limit_kb=memory_limit_kb, timeout=timeout)
+    return res["results"][0]
 
 
 # --------------------------------------------------------------------------- #
@@ -349,11 +376,9 @@ def _selftest() -> int:
     r = run_batch("int main(){ syntax error", LANG["cpp"], [""])
     check("bắt được lỗi biên dịch", r[0]["status"] == "Compilation Error", str(r[0]["status"]))
 
-    g = ("import os\n"
-         "print(os.environ.get('TEST_INDEX','?'), os.environ.get('BOUNDS','?'))")
-    r = run_program(g, "python", env={"TEST_INDEX": "7", "BOUNDS": '{\"n\":5}'})
-    check("generator nhận biến môi trường",
-          r["stdout"].strip() == '7 {"n":5}', repr(r["stdout"]))
+    g = "import os\nprint(os.environ.get('X', '?'))"
+    r = run_program(g, "python", env={"X": "7"})
+    check("chương trình nhận biến môi trường", r["stdout"].strip() == "7", repr(r["stdout"]))
 
     # registerGen cần argc/argv nên main PHẢI khai báo chúng — viết `int main()`
     # thì lỗi là "argc was not declared", chẳng liên quan gì tới testlib.
@@ -367,6 +392,36 @@ def _selftest() -> int:
     check("testlib.h có sẵn và sinh được số ngẫu nhiên",
           r[0]["status"] == "Accepted" and r[0]["stdout"].strip().isdigit(),
           f"{r[0]['status']}: {r[0]['stderr'][:150]}")
+
+    # Generator theo CHỦ ĐỀ: một chương trình, rẽ nhánh theo `-type`, nhận tham số
+    # qua cmd. Cùng lệnh → cùng test; nhãn seed `r1` chèn sau tên chương trình
+    # đổi seed mà testlib không coi là option.
+    gen = ('#include "testlib.h"\n'
+           'int main(int argc, char* argv[]){\n'
+           '    registerGen(argc, argv, 1);\n'
+           '    std::string t = opt<std::string>("type"); int n = opt<int>("n");\n'
+           '    if (t == "small") printf("%d %d\\n", n, rnd.next(1, 1000000));\n'
+           '    else if (t == "big") printf("%d %d\\n", n * 1000, rnd.next(1, 1000000));\n'
+           '    else quitf(_fail, "unknown type");\n'
+           '}')
+    res = run_program_batch(gen, "cpp", args_list=[
+        ["-type", "small", "-n", "3"], ["-type", "small", "-n", "3"],
+        ["r1", "-type", "small", "-n", "3"], ["-type", "big", "-n", "3"]])
+    outs = [x["stdout"] for x in res["results"]]
+    check("generator testlib nhận args_list, cùng lệnh cùng test, nhãn seed đổi test",
+          res["compile_ok"] and all(x["ok"] for x in res["results"])
+          and outs[0] == outs[1] and outs[0] != outs[2] and outs[3].startswith("3000 "),
+          f"{res['compile_output'][:150]} {outs}")
+
+    val = ('#include "testlib.h"\n'
+           'int main(int argc, char* argv[]){\n'
+           '    registerValidation(argc, argv);\n'
+           '    inf.readInt(1, 10, "n"); inf.readEoln(); inf.readEof();\n'
+           '}')
+    res = run_program_batch(val, "cpp", stdins=["5\n", "11\n", "5 \n"])
+    check("validator testlib chấp nhận/từ chối đúng",
+          [x["ok"] for x in res["results"]] == [True, False, False],
+          str([(x["status"], x["stderr"][:60]) for x in res["results"]]))
 
     print(f"\n{'TẤT CẢ ĐẠT' if not fails else str(fails) + ' MỤC HỎNG'}")
     return 0 if not fails else 1

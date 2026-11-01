@@ -75,9 +75,13 @@ class Submission:
 
     @property
     def judge_code(self) -> str:
-        """Mã nguồn đã chỉnh cho phù hợp máy chấm (hiện chỉ Java cần)."""
-        if self.language.lower() == "java":
+        """Mã nguồn đã chỉnh cho phù hợp máy chấm: Java đổi lớp thành Main, C/C++ đổi
+        định dạng in `%I64d` (chỉ chạy trên Windows) thành `%lld` — xem fix_i64."""
+        lang = self.language.lower()
+        if lang == "java":
             return normalize_java(self.code)
+        if LANG_ID.get(lang) in (54, 50):
+            return fix_i64(self.code)
         return self.code
 
 
@@ -195,20 +199,20 @@ def _norm_id(raw) -> str:
 _I64_FMT = re.compile(r"%I64([dux])")
 
 
-def _fix_i64(code: str) -> str:
+def fix_i64(code: str) -> str:
     """
-    TẠM THỜI, chỉ khi TCGEN_FIX_I64=1: `%I64d` → `%lld` trong oracle C/C++.
+    `%I64d/%I64u/%I64x` → `%lld/%llu/%llx` trong mã C/C++ — LUÔN áp dụng (từ 15/10/2026).
 
     `%I64d` là định dạng riêng của MSVC. Codeforces chạy Windows nên in đúng; glibc
-    trong container Linux không hiểu nó và in rác. Đo trên 1088_E: 52/120 tệp đáp án
-    của bộ tự sinh sai (in -1172691456 thay vì 9495000000000), kéo theo ~90 FP ở mọi
-    bộ test. Chỉ đổi định dạng in, không đụng thuật toán; tắt biến môi trường là
-    trở về nguyên bản trong đata.xlsx.
+    trong container Linux hiểu nó là cờ `I` + độ rộng 64 + `int` → số bị cắt 32 bit
+    kèm dấu cách thừa. Đo: 1088_E 52/120 đáp án sai; 1000_G 14/142 S+ "trượt" oan;
+    3,6% bài nộp C/C++ (cả S+ lẫn S−) trên 60 bài đầu. Chỉ đổi định dạng in, không
+    đụng thuật toán.
     """
-    import os
-    if os.environ.get("TCGEN_FIX_I64") != "1":
-        return code
     return _I64_FMT.sub(lambda m: "%ll" + m.group(1), code)
+
+
+_fix_i64 = fix_i64          # tên cũ cho bộ nạp đata.xlsx
 
 
 def load_ground_truth(xlsx_path: str | Path) -> dict[str, str]:
@@ -239,6 +243,11 @@ def load_ground_truth(xlsx_path: str | Path) -> dict[str, str]:
 def _load_hf(dataset_dir: str):
     from datasets import load_from_disk
     return load_from_disk(dataset_dir)
+
+
+@lru_cache(maxsize=1)
+def _id_index(dataset_dir: str) -> dict[str, int]:
+    return {_norm_id(pid): i for i, pid in enumerate(_load_hf(dataset_dir)["id"])}
 
 
 def _to_submissions(raw: list, prefix: str, is_correct: bool) -> list[Submission]:
@@ -295,3 +304,62 @@ def load_problems(
 
     problems.sort(key=lambda p: p.id)
     return problems, sorted(missing)
+
+
+def load_problems_by_id(
+        dataset_dir: str | Path,
+        ids: list[str],
+        oracle_labels: dict[str, str] | None = None,
+        with_submissions: bool = True,
+) -> tuple[list[Problem], list[str]]:
+    """
+    Nạp bài thẳng từ dataset, KHÔNG cần xlsx — dùng cho đánh giá đồng thuận S+.
+
+    `oracle_labels[id]` = nhãn một S+ (vd "correct_017_cpp") làm oracle cho pha
+    sinh test; nó được bỏ khỏi `problem.correct` để không bao giờ lọt vào pool đánh
+    giá. Checker phân loại bằng regex (không LLM) để kết quả tái lập được.
+
+    `with_submissions=False`: bỏ hai danh sách bài nộp (hàng trăm mã nguồn mỗi bài)
+    — pha sinh chỉ cần đề + oracle; giữ chúng cho 333 bài/tiến trình tốn ~1.5 GB.
+    """
+    ds = _load_hf(str(dataset_dir))
+    index = _id_index(str(dataset_dir))
+    problems, missing = [], []
+    for pid in ids:
+        i = index.get(_norm_id(pid))
+        if i is None:
+            missing.append(pid)
+            continue
+        row = ds[i]
+        kind, eps = classify_checker_regex(row.get("checker", ""))
+        correct = _to_submissions(row.get("correct_submissions"), "correct", True)
+        oracle_code, oracle_lang = "", "cpp"
+        if oracle_labels and (ol := oracle_labels.get(pid)):
+            hit = next((s for s in correct if s.label == ol), None)
+            if hit is None:
+                raise KeyError(f"{pid}: không có S+ nhãn {ol!r} để làm oracle")
+            oracle_code, oracle_lang = hit.judge_code, hit.language
+            correct = [s for s in correct if s.label != ol]
+        problems.append(Problem(
+            id=_norm_id(pid),
+            title=row.get("title") or pid,
+            description=row.get("description") or "",
+            oracle_code=oracle_code,
+            oracle_lang=oracle_lang,
+            time_limit_ms=int(row.get("time_limit") or 1000),
+            memory_limit_mb=int(row.get("memory_limit") or 256),
+            checker_kind=kind,
+            checker_eps=eps,
+            correct=correct if with_submissions else [],
+            incorrect=(_to_submissions(row.get("incorrect_submissions"), "incorrect", False)
+                       if with_submissions else []),
+        ))
+    return problems, missing
+
+
+def load_dataset_row(dataset_dir: str | Path, pid: str) -> dict:
+    """Dòng thô của dataset (generator, generator_cmd, validator của CC+, ...)."""
+    i = _id_index(str(dataset_dir)).get(_norm_id(pid))
+    if i is None:
+        raise KeyError(pid)
+    return _load_hf(str(dataset_dir))[i]

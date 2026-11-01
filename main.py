@@ -12,15 +12,22 @@ Sử dụng theo chương trình (Programmatic):
 
 import json
 import re
+import shutil
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from pipelines.analysis          import analyze_capability, extract_constraints, save_capability
+from pipelines.analysis          import (analyze_capability, answer_bound_violation,
+                                        extract_constraints, save_capability)
 from pipelines.planning          import plan_tests, save_plan, flatten_families, compile_dsl
 from pipelines.hidden_planner     import plan_hidden_patterns
-from pipelines.synthesis         import synthesize_family, run_generator, save_synthesis_multi
-from pipelines.validation        import sanity_check, normalize_input, validate_input
+from pipelines.llm               import chat_messages, extract_tag
+from pipelines.synthesis         import (
+    render_theme_task, parse_commands, command_type, plan_type_commands, run_commands,
+    type_id, excerpt, save_theme_generator, save_family_tests,
+)
+from pipelines.validation        import sanity_check, validate_inputs
 from pipelines.validator_builder import build_validator
-from pipelines.execution         import run_oracle, LANG
+from pipelines.execution         import run_oracle_batch, LANG
 from pipelines.evaluation        import evaluate_testcase_multi, save_evaluation
 from pipelines.output_analysis   import (
     output_distribution, detect_trivial_vulnerability,
@@ -28,8 +35,7 @@ from pipelines.output_analysis   import (
 )
 from pipelines.diversity         import (
     size_profile, input_diversity, diversity_profile, subcase_shortfall,
-    static_randomness, variation_allowed, intra_case_diversity,
-    indexes_by_test_index,
+    intra_case_diversity,
 )
 from pipelines.taxonomy          import is_single_instance, has_uniform_values
 
@@ -100,534 +106,435 @@ def build_trivial_solvers(capability: dict) -> list[dict]:
     return solvers
 
 # --------------------------------------------------------------------------- #
-# Phần lõi: xử lý một họ trường hợp kiểm thử
+# Phần lõi: MỘT chủ đề = MỘT generator testlib, mỗi case là một nhánh `-type`
 # --------------------------------------------------------------------------- #
 
-def _timeout_for(family: dict) -> int:
-    """
-    Timeout của bộ sinh theo QUY MÔ đầu vào (`scale`), không theo nhãn loại.
+# Số vòng sửa generator của một chủ đề. Mỗi vòng: 1 lời gọi LLM, 1 lần biên dịch
+# + chạy mọi lệnh, 1 lần validator, 1 lần oracle — tất cả theo lô.
+MAX_THEME_ITERS = 6
 
-    Đo được trước khi bỏ ba nhãn cũ: family `negative` lớn nhất sinh ra 18 MB
-    còn family `performance` nhỏ nhất chỉ 177 KB — nhãn loại không dự báo được
-    thời gian sinh, nên family suy biến-ở-quy-mô hay bị timeout oan.
-    """
-    from pipelines.synthesis import GENERATOR_TIMEOUT_PERF, GENERATOR_TIMEOUT_DEFAULT
-    large = (
-        family.get("scale") == "max"
-        or str(family.get("boundary_position", "")).lower() in ("max", "degenerate")
-        or bool((family.get("constraints") or {}).get("target_size"))
-    )
-    return GENERATOR_TIMEOUT_PERF if large else GENERATOR_TIMEOUT_DEFAULT
+# Số vòng liên tiếp validator từ chối MỘT case với CÙNG một lỗi trước khi bỏ
+# case đó. Validator từ chối lặp lại gần như chắc chắn là đặc tả case mâu thuẫn
+# với đề (ví dụ đòi "điểm trùng nhau" trong khi đề bảo đảm mọi điểm phân biệt) —
+# sửa mã không cứu được, và case đó kéo cả chủ đề đốt thêm lượt LLM.
+STUCK_THRESHOLD = 3
 
-
-# Số lần một lỗi ĐỒNG DẠNG được phép lặp lại trước khi bỏ cuộc. Khi generator
-# trượt cùng một ràng buộc nhiều lần liên tiếp, gần như chắc chắn đặc tả họ kiểm
-# thử mâu thuẫn với validator (ví dụ: kế hoạch đòi "điểm trùng nhau" trong khi đề
-# bảo đảm mọi điểm phân biệt) — sửa mã nguồn không bao giờ cứu được, và mỗi lần
-# thử lại tốn một lời gọi LLM.
-STUCK_THRESHOLD = 5
-
-# Số lần ép bộ sinh tuân thủ spec (ngẫu nhiên hoá + đủ sub-testcase) trước khi
-# đành chấp nhận một họ kém chất lượng — còn hơn mất hẳn họ đó.
-MAX_SPEC_REPAIRS = 2
-
-# Số tệp tối thiểu cho family `scale == "small"` (xem _process_family).
+# Số tệp tối thiểu cho family `scale == "small"`: rẻ cả lúc sinh lẫn lúc chấm,
+# và giá trị của nó nằm ở việc phủ NHIỀU cấu trúc nhỏ khác nhau.
 SMALL_SCALE_FILES = 8
 
-
-def _is_python_traceback(message: str) -> bool:
-    return "Traceback" in message or "exited with code" in message
+MAX_FAILURES_IN_FEEDBACK = 8
 
 
-def _is_validator_failure(message: str) -> bool:
+@dataclass
+class _Case:
+    """Một họ kiểm thử (case) bên trong chủ đề — một nhánh của generator."""
+    idx: int
+    family: dict
+    spec: dict                     # đặc tả đã qua compile_dsl
+    tid: str                       # giá trị của `-type`
+    k: int                         # số test cần sinh
+    single_instance: bool
+    uniform_values: bool
+
+
+@dataclass
+class _CaseRun:
+    """Kết quả một vòng của một case: các test hợp lệ + vấn đề cần phản hồi."""
+    commands: list = field(default_factory=list)     # lệnh của từng test giữ lại
+    inputs: list = field(default_factory=list)
+    outputs: list = field(default_factory=list)
+    all_valid: list = field(default_factory=list)    # kể cả bản trùng (đo đa dạng)
+    problems: list = field(default_factory=list)
+    oracle_time: float = 0.0
+    oracle_memory: int = 0
+    dropped_dupes: int = 0
+    diversity: dict = field(default_factory=dict)
+    shortfall: dict | None = None
+    intra: dict = field(default_factory=dict)
+
+
+@dataclass
+class _Attempt:
+    code: str
+    analysis: str = ""
+    runs: dict = field(default_factory=dict)         # tid -> _CaseRun
+    feedback: str = ""
+    rejections: dict = field(default_factory=dict)   # tid -> [chữ ký lỗi validator]
+
+    def score(self) -> tuple:
+        clean = sum(1 for r in self.runs.values() if r.inputs and not r.problems)
+        return clean, sum(len(r.inputs) for r in self.runs.values())
+
+
+def _validator_signature(message: str) -> str:
     """
-    Đây có phải VALIDATOR TỪ CHỐI đầu vào không?
-
-    Nhận diện bằng dấu hiệu tường minh do validation.validate_input phát ra, chứ
-    KHÔNG suy ra bằng "không phải traceback": bản thân validator cũng có thể crash
-    và khi đó thông báo cũng chứa traceback, dễ bị xếp nhầm loại.
+    Rút thông báo từ chối của validator thành 'loại lỗi', bỏ số liệu cụ thể:
+    "n equals to 0, violates [1, 100] (line 1)" và cùng lỗi ở line 4 là MỘT lỗi.
     """
-    return "VALIDATOR FAILED" in (message or "")
+    return re.sub(r"[^a-z]+", " ", message.lower()).strip()[:80]
 
 
-def _error_headline(message: str) -> str:
+def _evaluate_theme(code: str, commands: list[list[str]], cases: list[_Case],
+                    validator_code: str, oracle_code: str, language_id: int,
+                    multi_test: bool, answer_bounds: list[dict] | None = None) -> _Attempt:
     """
-    Rút phần CÓ THÔNG TIN của thông báo lỗi để in ra log.
-
-    Với traceback Python, 120 ký tự ĐẦU chỉ là khung ("Generator exited with
-    code ...: Traceback (most recent call last):") — giống hệt nhau ở mọi lỗi, nên
-    log trông như lặp một lỗi duy nhất trong khi thực ra mỗi lượt hỏng một kiểu.
-    Thứ cần đọc là DÒNG CUỐI (kiểu exception + thông điệp) kèm số dòng gây lỗi.
+    Chạy MỌI lệnh của chủ đề → sanity → validator → khử trùng → oracle → các cổng
+    đa dạng. Điền `runs` và `feedback` (rỗng = đạt hoàn toàn).
     """
-    msg = (message or "").strip()
-    if not _is_python_traceback(msg):
-        return msg[:150].replace("\n", " ")
+    att = _Attempt(code, runs={c.tid: _CaseRun() for c in cases})
+    by_tid = {c.tid: c for c in cases}
+    failures: list[str] = []            # lỗi theo lệnh
+    unplanned = 0                       # lệnh không chạy được vì sai -type
 
-    lines = [l.strip() for l in msg.splitlines() if l.strip()]
-    tail = lines[-1] if lines else msg
-    nos = re.findall(r"line (\d+)", msg)
-    where = f"(dòng {nos[-1]}) " if nos else ""
-    return f"{where}{tail[:150]}"
+    by_type: dict[str, list[list[str]]] = {}
+    for args in commands:
+        t = command_type(args)
+        if t in by_tid:
+            by_type.setdefault(t, []).append(args)
+            continue
+        unplanned += 1
+        if t is None:
+            failures.append(f"`./gen {' '.join(args)}` has no -type option.")
+        else:
+            failures.append(f"`./gen {' '.join(args)}` uses unknown or dropped type '{t}'. "
+                            f"Valid types: {', '.join(by_tid)}.")
+
+    planned: list[tuple[str, list[str]]] = []
+    for c in cases:
+        cmds = by_type.get(c.tid, [])
+        if not cmds:
+            att.runs[c.tid].problems.append(
+                f"type `{c.tid}` has no commands; give at least {c.k} different ones.")
+        planned += [(c.tid, a) for a in plan_type_commands(cmds, c.k)]
+
+    compile_error, outcomes = run_commands(code, [a for _, a in planned])
+    if compile_error is not None:
+        att.feedback = f"The generator failed to COMPILE:\n{compile_error[:3000]}"
+        return att
+
+    produced = []
+    for (tid, _), o in zip(planned, outcomes):
+        if o.ok and (why := sanity_check(o.stdout)):
+            o.ok, o.error = False, why
+        if o.ok:
+            produced.append((tid, o))
+        else:
+            failures.append(f"[type {tid}] Command `{o.command}` failed: {o.error}")
+
+    try:
+        verdicts = validate_inputs(validator_code, [o.stdout for _, o in produced])
+    except RuntimeError as e:              # validator đã qua giám sát — không nên xảy ra
+        att.feedback = str(e)
+        return att
+    for (tid, o), (ok, msg) in zip(produced, verdicts):
+        run = att.runs[tid]
+        if not ok:
+            failures.append(f"[type {tid}] Validation FAILED for `{o.command}`:\n{msg}\n"
+                            f"Generated input (beginning):\n```\n{excerpt(o.stdout)}\n```")
+            att.rejections.setdefault(tid, []).append(_validator_signature(msg))
+            continue
+        run.all_valid.append(o.stdout)
+        if o.stdout in run.inputs:
+            run.dropped_dupes += 1
+            continue
+        run.inputs.append(o.stdout)
+        run.commands.append(o.args)
+
+    # Oracle trên mọi test giữ lại của cả chủ đề — MỘT lần biên dịch.
+    flat = [(tid, i) for tid, run in att.runs.items() for i in range(len(run.inputs))]
+    oracle_res = run_oracle_batch(oracle_code, language_id,
+                                  [att.runs[t].inputs[i] for t, i in flat])
+    keep: dict[str, list[int]] = {tid: [] for tid in att.runs}
+    for (tid, i), r in zip(flat, oracle_res):
+        run = att.runs[tid]
+        if not r.get("ok"):
+            run.problems.append(
+                f"type `{tid}`: the reference solution failed ({r.get('status')}) on "
+                f"`./gen {' '.join(run.commands[i])}` — the input is probably outside what the "
+                f"problem allows or too large to solve in time.")
+            continue
+        # Cam kết của đề về ĐÁP ÁN (vd. "nhiên liệu ≤ 10^9", 1011_C): validator chỉ kiểm
+        # input nên không bắt được; test có đáp án vượt cam kết làm các lời giải đúng
+        # bất đồng → vô giá trị. Loại và báo lại cho LLM.
+        if why := answer_bound_violation(r.get("stdout", ""), answer_bounds):
+            run.problems.append(f"type `{tid}`: `./gen {' '.join(run.commands[i])}` — {why}.")
+            continue
+        keep[tid].append(i)
+        run.outputs.append(r.get("stdout", ""))
+        run.oracle_time += r.get("time", 0.0) or 0.0
+        run.oracle_memory = max(run.oracle_memory, r.get("memory", 0) or 0)
+    for tid, run in att.runs.items():
+        run.inputs = [run.inputs[i] for i in keep[tid]]
+        run.commands = [run.commands[i] for i in keep[tid]]
+
+    for c in cases:
+        run = att.runs[c.tid]
+        if not run.all_valid:
+            if by_type.get(c.tid):
+                run.problems.append(f"type `{c.tid}`: none of its commands produced a valid test.")
+            continue
+        # Validator chỉ kiểm input HỢP LỆ, không kiểm generator làm đúng việc được
+        # giao. Các kiểu bỏ bê spec lọt qua validator được bắt ở đây.
+        run.diversity = input_diversity(run.all_valid, c.spec)
+        run.shortfall = subcase_shortfall(run.inputs, c.spec, multi_test)
+        run.intra = intra_case_diversity(run.inputs, run.outputs, multi_test)
+        if c.single_instance:
+            continue                        # không gian input chỉ có một điểm
+        n = len(run.all_valid)
+        if run.diversity.get("degenerate"):
+            run.problems.append(
+                f"type `{c.tid}`: all {n} commands produce the SAME test. Commands of one "
+                f"type must differ in sizes/parameters, and the branch must draw its data "
+                f"with rnd so a different command line gives different data.")
+        elif run.diversity.get("cosmetic"):
+            run.problems.append(
+                f"type `{c.tid}`: the {n} tests are only PERMUTATIONS of one dataset — "
+                f"shuffling is not randomisation. Draw the values themselves with rnd "
+                f"(sizes, coordinates, weights, shape parameters), keeping the property "
+                f"the type targets.")
+        if run.intra.get("degenerate") and not c.uniform_values:
+            run.problems.append(
+                f"type `{c.tid}`: the sub-testcases inside one file are identical "
+                f"({run.intra['reason']}). They must differ in size and data.")
+        if run.shortfall:
+            run.problems.append(
+                f"type `{c.tid}`: too few sub-testcases — the spec requires "
+                f"min_subcases={run.shortfall['required']} but T={run.shortfall['worst']} "
+                f"(T per test: {run.shortfall['counts']}).")
+        # SUY BIẾN ĐÁP ÁN: các test khác nhau nhưng oracle trả CÙNG một đáp án cho
+        # tất cả → case thực chất chỉ kiểm một tình huống. Miễn case quy mô max và
+        # case mà một đáp án duy nhất chính là bản chất (giá trị đồng nhất).
+        answers = {o.strip() for o in run.outputs}
+        if (len(run.outputs) >= 3 and len(answers) == 1 and not c.uniform_values
+                and c.family.get("scale") != "max"):
+            run.problems.append(
+                f"type `{c.tid}`: all {len(run.outputs)} tests are different but the "
+                f"reference solution gives the SAME answer {next(iter(answers))[:60]!r} for "
+                f"every one — the type tests a single situation. Realise its structure in "
+                f"genuinely different ways (parity, positions, counts) so answers differ.")
+
+    parts = []
+    if failures:
+        parts.append(f"{len(failures)} of {len(planned) + unplanned} commands produced no valid "
+                     f"test. First "
+                     f"{min(len(failures), MAX_FAILURES_IN_FEEDBACK)}:\n\n"
+                     + "\n\n".join(failures[:MAX_FAILURES_IN_FEEDBACK]))
+    problems = [p for run in att.runs.values() for p in run.problems]
+    if problems:
+        parts.append("Problems per type:\n" + "\n".join(f"- {p}" for p in problems))
+    if parts:
+        parts.append("Reflect on why, then revise the generator program and/or the commands. "
+                     "Do not change the logic of branches that already work, but output the "
+                     "COMPLETE generator source again (every branch, includes and main) — never "
+                     "a diff or an 'unchanged' placeholder — and the full list of commands.")
+    att.feedback = "\n\n".join(parts)
+    return att
 
 
-def _error_signature(message: str) -> str:
-    """
-    Rút gọn thông báo lỗi thành 'loại lỗi', bỏ qua số liệu cụ thể.
-
-    HAI loại lỗi cần đối xử NGƯỢC nhau:
-
-    * Validator FAIL — "Duplicate power source (0,0) at line 3" và cùng lỗi ở
-      line 4 là CÙNG một lỗi; số dòng chỉ là chi tiết, phải bỏ để nhận ra generator
-      đang đâm vào đúng một ràng buộc đề cấm.
-
-    * Generator crash (Traceback Python) — NGƯỢC lại: số dòng chính là danh tính.
-      Crash ở dòng 4 rồi crash ở dòng 7 nghĩa là mô hình đã sửa code và gặp bug
-      MỚI — đang tiến triển, không hề kẹt. Nghiền mất số dòng (như bản cũ) khiến
-      hai crash khác nhau bị gộp thành một, và pipeline bỏ cuộc oan ở lần thứ 5.
-      Nên ở đây GIỮ số dòng cuối + kiểu exception.
-    """
-    if _is_python_traceback(message):
-        line_nos = re.findall(r"line (\d+)", message)
-        last_line = line_nos[-1] if line_nos else "?"
-        # dòng cuối của traceback thường là "TypeError: ..." / "ValueError: ..."
-        tail = [l.strip() for l in message.strip().splitlines() if l.strip()]
-        exc = re.sub(r"[0-9]+", "N", tail[-1].lower())[:50] if tail else ""
-        return f"pytb line {last_line} {exc}"[:80]
-
-    body = message.split("FAIL:", 1)[-1]
-    return re.sub(r"[^a-z]+", " ", body.lower()).strip()[:80]
-
-
-def _process_family(
-        family: dict,
-        idx: int,
+def _process_theme(
+        theme: str,
+        cases: list[_Case],
         problem_statement: str,
         oracle_code: str,
         language_id: int,
         oracle_lang: str,
-        cat_dir: Path,
         solver_pool: list[dict],
         capability: dict,
         validator_code: str,
         verbose: bool,
         feedback: str = "",
-        files_per_family: int = 2,
+        log_dir: Path | None = None,
+        log_prefix: str = "",
 ) -> dict | None:
     """
-    PROMPT3 → bộ sinh → kiểm tra tính hợp lệ cơ bản → bộ kiểm định → oracle → [đánh giá] → lưu.
-    Trả về mục tóm tắt hoặc None nếu thất bại.
+    Sinh + sửa MỘT generator testlib cho cả chủ đề, rồi thu test của từng case.
+    Test không được ghi ra đĩa ở đây (xem `_save_theme`) để vòng sinh lại theo
+    kill-rate có thể so bản mới với bản cũ trước khi chọn. Chỉ nguyên văn phản
+    hồi LLM từng vòng được ghi vào `log_dir` để tra cứu khi vòng nào hỏng.
+
+    Trả {"code", "analysis", "entries": [(case, run, entry)]} hoặc None.
     """
-    name = family.get("name", f"family_{idx}")
-    label = family.get("taxonomy_key") or family.get("theme", "freeform")
-    _log(verbose, f"  [{family.get('priority', '?'):6}/{family.get('scale', '?'):3}] {label}")
+    multi_test = capability.get("multi_test_case", False)
+    per_type = max(c.k for c in cases)
+    task = render_theme_task(problem_statement, theme, [(c.tid, c.spec) for c in cases],
+                             oracle_code, oracle_lang, validator_code, per_type,
+                             feedback=feedback)
+    messages = [{"role": "user", "content": task}]
+    active = list(cases)
+    stuck: dict[str, dict[str, int]] = {}
+    best: _Attempt | None = None
 
-    # Biên dịch DSL: chèn các ràng buộc năng lực vào đặc tả họ trường hợp kiểm thử
-    compiled_family = compile_dsl(family, capability)
-
-    # Trường hợp mà không gian đầu vào hợp lệ chỉ là MỘT điểm ("mọi giá trị ở cực
-    # đại", "lưới 1×1", "xâu rỗng"). Ép sinh lại để có K tệp khác nhau là đòi hỏi
-    # điều bất khả thi: chúng phải trùng nhau. Chỉ khử trùng lặp và đi tiếp.
-    single_instance = is_single_instance(family.get("taxonomy_key", ""))
-    if single_instance:
-        _log(verbose, "    [một-instance] bỏ qua cổng ngẫu nhiên hoá — "
-                      "không gian đầu vào chỉ có một điểm, chỉ khử trùng lặp")
-
-    # Case mà giá trị giống nhau TRONG một tệp chính là yêu cầu ("mọi phần tử
-    # bằng nhau", "trọng số bằng nhau", "nhiều bản trùng lặp"). Cổng đa dạng nội
-    # tệp sẽ phạt đúng những family đang làm đúng. Các TỆP vẫn phải khác nhau —
-    # giá trị được lặp phải là một giá trị ngẫu nhiên khác nhau mỗi lần chạy.
-    uniform_values = has_uniform_values(family.get("taxonomy_key", ""))
-    if uniform_values:
-        _log(verbose, "    [giá-trị-đồng-nhất] bỏ qua cổng đa dạng NỘI TỆP — "
-                      "case này yêu cầu các giá trị giống nhau; các tệp vẫn phải khác nhau")
-
-    # `feedback` đến từ vòng phản hồi kill-rate: họ kiểm thử này đã được sinh một
-    # lần và không giết được lời giải sai nào, nên lần này phải làm khó hơn.
-    error_context = feedback
-    error_history: list[str] = []          # các lỗi ĐÃ gặp, để LLM không lặp lại
-    # HAI bộ đếm tách bạch, vì hai loại lỗi có ý nghĩa khác hẳn nhau:
-    #   signature_count  — số lần VALIDATOR TỪ CHỐI cùng một lỗi. Chỉ bộ đếm này
-    #                      mới đẩy tới ngưỡng bỏ cuộc: validator từ chối lặp lại
-    #                      nghĩa là kế hoạch đòi đầu vào đề CẤM, sửa nữa vô ích.
-    #   generator_crashes — số lần MÃ BỘ SINH tự chết (traceback). Đây là bug code
-    #                      mô hình sửa được, nên chỉ ghi nhận để theo dõi chứ
-    #                      không bao giờ làm bỏ cuộc sớm.
-    signature_count: dict[str, int] = {}
-    generator_crashes = 0
-    spec_repairs = 0
-    diversity: dict = {}
-    shortfall: dict | None = None
-    static: dict = {}
-    intra: dict = {}
-    max_repair = 10
-    # Số tệp sinh cho mỗi họ kiểm thử. Đây là núm điều khiển chi phí lớn nhất
-    # của toàn pipeline: mỗi tệp tốn 1 lời gọi oracle + 1 lời gọi cho MỖI bộ giải
-    # trong pool đánh giá. Với K=2 và pool 10 là 22 lời gọi judge cho một family.
-    #
-    # K=2 là đủ để mọi cổng đa dạng vẫn hoạt động: so hai tệp với nhau vẫn phát
-    # hiện được generator hardcode, chỉ hoán vị, hay bỏ qua TEST_INDEX. Tăng K
-    # chỉ làm dày thêm cùng một tính chất chứ không mở ra tính chất mới — thứ
-    # quyết định là chất lượng từng tệp, không phải số lượng tệp.
-    K = max(1, files_per_family)
-    # Family `small` rẻ cả lúc sinh lẫn lúc chấm (vài byte mỗi tệp), và giá trị
-    # của nó nằm ở việc phủ NHIỀU cấu trúc nhỏ khác nhau — một tệp không đủ.
-    if family.get("scale") == "small":
-        K = max(K, SMALL_SCALE_FILES)
-
-    for attempt in range(max_repair + 1):
-        spec = dict(compiled_family)
-        if error_context:
-            # Đưa cả lịch sử chứ không chỉ lỗi cuối: chỉ thấy lỗi cuối thì mô hình
-            # không biết mình đã thử cách đó và trượt rồi, nên nó sinh lại y hệt.
-            spec["_previous_error"] = error_context
-            if len(error_history) > 1:
-                spec["_previous_error"] += (
-                    "\n\nEARLIER attempts also failed, for these reasons:\n"
-                    + "\n".join(f"  - {e}" for e in error_history[:-1][-4:])
-                    + "\nDo NOT repeat any of the approaches that already failed above."
-                )
-
-        # PROMPT3 — tổng hợp bộ sinh và bộ kiểm định
+    for it in range(1, MAX_THEME_ITERS + 1):
         try:
-            gen_result = synthesize_family(problem_statement, spec, oracle_code, oracle_lang)
+            resp = chat_messages(messages)
         except Exception as e:
-            _log(verbose, f"    [prompt3 error] {e}")
-            return None
-
-        gen_code = gen_result.get("generator_code", "")
-        if not gen_code.strip():
-            _log(verbose, "    [skip] no generator_code")
-            return None
-
-        # Kiểm tra TĨNH trước khi chạy: bộ sinh có khả năng tạo đầu ra khác nhau
-        # không? Bắt được ngay kiểu `random.seed(...)` rồi hardcode toàn bộ dữ
-        # liệu, mà không phải tốn 5 lần chạy generator + 5 lần validator mới biết.
-        # TEST_INDEX dùng làm chỉ số mảng: các tệp vẫn khác nhau hợp lệ nên mọi
-        # cổng đa dạng đều cho qua, nhưng chỉ K phần tử đầu của mảng từng được
-        # dùng. Cổng này là LƯỚI DỰ PHÒNG: gốc rễ đã sửa bằng cách đưa
-        # `size_range` (một khoảng) thay cho `size_sweep` (một mảng) — không
-        # có mảng thì không có gì để lập chỉ số. Nhưng mô hình vẫn có thể tự
-        # dựng mảng, nên vẫn chặn.
-        indexing = indexes_by_test_index(gen_code)
-        if indexing["indexes"] and spec_repairs < MAX_SPEC_REPAIRS:
-            spec_repairs += 1
-            error_context = (
-                f"TEST_INDEX USED AS AN ARRAY SUBSCRIPT — {indexing['reason']}.\n"
-                f"This generator runs only {K} times, so only the first {K} entries "
-                f"of that list are ever produced. Every larger entry, including the "
-                f"maximum size, is dead code and the size sweep is defeated. The "
-                f"files still differ, so no diversity check catches this.\n"
-                f"TEST_INDEX is for SEEDING ONLY. Draw the size at random instead:\n"
-                f"  random.seed(int(os.environ.get('TEST_INDEX', 0)))\n"
-                f"  n = random.choice(size_sweep)        # or\n"
-                f"  n = random.randint(min_n, max_n)\n"
-                f"Never write `sizes[test_index]` or any subscript whose index "
-                f"derives from TEST_INDEX."
-            )
-            _log(verbose, f"    [spec {spec_repairs}/{MAX_SPEC_REPAIRS}] {indexing['reason']}")
-            continue
-
-        static = static_randomness(gen_code)
-        if static["deterministic"] and not single_instance \
-                and variation_allowed(compiled_family)[0] \
-                and spec_repairs < MAX_SPEC_REPAIRS:
-            spec_repairs += 1
-            _, why = variation_allowed(compiled_family)
-            error_context = (
-                f"DETERMINISTIC GENERATOR — {static['reason']}.\n"
-                f"It produces {K} byte-identical files, while {why}.\n"
-                f"Calling random.seed() while every printed value is a literal in "
-                f"your source is worthless.\n\n"
-                f"Your problem is not 'forgot to call random'. It is that you do "
-                f"not yet know how to randomize WHILE PRESERVING the structural "
-                f"property this family targets. Follow these 4 steps exactly:\n"
-                f"  1. Draw the SHAPE PARAMETERS at random (size, scale, offset, "
-                f"counts).\n"
-                f"  2. BUILD the structure from those parameters — no literals.\n"
-                f"  3. Apply a randomly chosen INVARIANT-PRESERVING TRANSFORM: "
-                f"geometry -> translate by (dx, dy) / scale by k / reflect an axis; "
-                f"arrays -> add a constant / permute; graphs -> relabel vertices by "
-                f"a random permutation / shuffle the edge list.\n"
-                f"  4. SHUFFLE the emission order of anything the problem treats "
-                f"as a set.\n\n"
-                f"Example: instead of `pts = [(0,0), (0,2), (2,0)]`, write\n"
-                f"  s = random.randint(1, 10**5); dx = random.randint(-10**8, 10**8)\n"
-                f"  pts = [(0,0), (0,2*s), (2*s,0)]\n"
-                f"  pts = [(x+dx, y) for x, y in pts]; random.shuffle(pts)\n"
-                f"The point count and the triangular shape stay fixed; position, "
-                f"scale and ordering all change.\n"
-                f"If the spec pins an exact boundary (e.g. N=N_max), keep THAT "
-                f"value fixed and randomize everything else."
-            )
-            _log(verbose, f"    [spec {spec_repairs}/{MAX_SPEC_REPAIRS}] tĩnh: {static['reason']}")
-            continue
-
-        # Thực thi bộ sinh K lần
-        generated_inputs = []
-        try:
-            for k in range(K):
-                # Cận được TRUYỀN VÀO lúc chạy, không nhúng vào mã nguồn. Khai
-                # báo `N_MIN, N_MAX = 3, 100000` ở đầu file vẫn là số cứng, chỉ
-                # là dời chỗ: nếu ràng buộc đọc sai thì không gì phát hiện được.
-                # Truyền qua môi trường thì cận luôn khớp với constraints.json.
-                raw = run_generator(
-                    gen_code, timeout=_timeout_for(family),
-                    env={
-                        "TEST_INDEX": str(k),
-                        "BOUNDS": json.dumps(
-                            (compiled_family.get("constraints") or {}).get("var_bounds") or {}),
-                        "SIZE_RANGE": json.dumps(
-                            (compiled_family.get("constraints") or {}).get("size_range") or {}),
-                    })
-                sanity_check(raw)
-                full_input = normalize_input(raw)
-                if validator_code.strip():
-                    validate_input(validator_code, full_input)
-                generated_inputs.append(full_input)
-
-            # Validator chỉ kiểm tra đầu vào HỢP LỆ, không kiểm tra generator có
-            # làm đúng việc được giao. Hai cách bỏ bê spec phổ biến nhất, cả hai
-            # đều lọt qua validator:
-            #   1. phớt lờ TEST_INDEX  → K tệp giống hệt nhau, trả tiền chấm K lần
-            #                            cho đúng MỘT test;
-            #   2. phớt lờ min_subcases → in T=1 trong khi spec đòi >= 15.
-            multi_test = capability.get("multi_test_case", False)
-            diversity = input_diversity(generated_inputs, compiled_family)
-            shortfall = subcase_shortfall(generated_inputs, compiled_family, multi_test)
-            # Đa dạng NỘI TỆP: 5 tệp khác nhau vẫn có thể mỗi tệp là T bản sao của
-            # cùng một sub-case. Chỉ xét phía dữ liệu vào ở đây; phía đáp án tính
-            # lại sau khi chạy oracle và chỉ dùng để báo cáo.
-            intra = intra_case_diversity(generated_inputs, [], multi_test)
-
-            # `intra["degenerate"]` chỉ tính khi case KHÔNG đòi hỏi giá trị đồng nhất.
-            intra_bad = intra["degenerate"] and not uniform_values
-            if (not single_instance
-                    and (diversity["degenerate"] or diversity.get("cosmetic")
-                         or shortfall or intra_bad)
-                    and spec_repairs < MAX_SPEC_REPAIRS):
-                spec_repairs += 1
-                parts = []
-                if diversity["degenerate"]:
-                    parts.append(
-                        f"GENERATOR IS NOT RANDOM: {diversity['reason']}.\n"
-                        f"This generator is executed {K} times with the environment "
-                        f"variable TEST_INDEX = 0..{K - 1}, and it MUST emit a "
-                        f"different file each time. Read os.environ['TEST_INDEX'], "
-                        f"use it to seed random, then actually RANDOMIZE the data: "
-                        f"element values, ordering, and sizes within the legal "
-                        f"range. Computing a seed and never drawing from it is "
-                        f"worthless. Preserve the structural property this family "
-                        f"targets — vary only the concrete data."
-                    )
-                if diversity.get("cosmetic"):
-                    parts.append(
-                        f"COSMETIC RANDOMISATION: {diversity['reason']}.\n"
-                        f"Shuffling the emission order is NOT randomisation when the "
-                        f"problem treats the data as a set — all {K} files are "
-                        f"permutations of ONE dataset and the oracle returns the same "
-                        f"answer for every one of them, so you produced a single test "
-                        f"{K} times.\n"
-                        f"The VALUES themselves must be drawn at random, not computed "
-                        f"by a deterministic formula. If the family pins the size "
-                        f"(a minimum-size case), then the size is the ONLY thing that "
-                        f"stays fixed — every coordinate, weight and label must still "
-                        f"vary between runs, along with the shape parameters "
-                        f"(a collinear line's slope and intercept, the spacing between "
-                        f"points, the offset of the whole configuration)."
-                    )
-                if intra_bad:
-                    parts.append(
-                        f"SUB-TESTCASES INSIDE ONE FILE ARE IDENTICAL: "
-                        f"{intra['reason']}.\n"
-                        f"Each file holds several sub-testcases and they must "
-                        f"DIFFER: different sizes, different data, leading to "
-                        f"different answers. Repeating one sub-testcase T times "
-                        f"means the file really exercises a single situation."
-                    )
-                if shortfall:
-                    parts.append(
-                        f"TOO FEW SUB-TESTCASES: the spec requires min_subcases="
-                        f"{shortfall['required']} but the generator printed T="
-                        f"{shortfall['worst']} (T across the {K} runs: "
-                        f"{shortfall['counts']}). Print T >= "
-                        f"{shortfall['required']} and emit that many independent "
-                        f"sub-testcases, each with different data."
-                    )
-                error_context = "\n\n".join(parts)
-                _log(verbose, f"    [spec {spec_repairs}/{MAX_SPEC_REPAIRS}] "
-                              + "; ".join(
-                                  ([diversity["reason"]] if diversity["degenerate"] else [])
-                                  + (["chỉ hoán vị, giá trị tất định"] if diversity.get("cosmetic") else [])
-                                  + (["sub-case trong tệp trùng nhau"] if intra_bad else [])
-                                  + ([f"T={shortfall['worst']} < {shortfall['required']}"]
-                                     if shortfall else [])))
-                continue
-
-            if shortfall:
-                _log(verbose, f"    [GATE] T={shortfall['worst']} < min_subcases="
-                              f"{shortfall['required']} — bộ sinh không sửa được")
-
-            # Cổng SUY BIẾN ĐÁP ÁN: các tệp khác nhau về byte nhưng oracle trả CÙNG
-            # một đáp án cho tất cả → family thực chất chỉ kiểm một tình huống. Đo
-            # trên 1109_B: family "cấu trúc xoay" sinh 8 xâu toàn một chữ cái, cả 8
-            # đều "Impossible", không bắt thêm được lời giải sai nào. Cổng đa dạng
-            # input không thấy được chuyện này vì các input vẫn khác nhau.
-            #
-            # Không dựa vào target_answer / answer_space: LLM điền "1" cho mọi family
-            # và answer_space lẫn giá trị bịa. Miễn các case mà một đáp án duy nhất
-            # chính là bản chất (một-instance, giá trị đồng nhất) và case quy mô max.
-            distinct_inputs = list(dict.fromkeys(generated_inputs))
-            if (len(distinct_inputs) >= 3 and not single_instance and not uniform_values
-                    and family.get("scale") != "max" and spec_repairs < MAX_SPEC_REPAIRS):
-                probe = [run_oracle(oracle_code, language_id, x) for x in distinct_inputs]
-                if all(p.get("ok") for p in probe):
-                    answers = {p["stdout"].strip() for p in probe}
-                    if len(answers) == 1:
-                        spec_repairs += 1
-                        only = next(iter(answers))
-                        error_context = (
-                            f"ANSWER COLLAPSE: all {len(distinct_inputs)} generated files are "
-                            f"different, but the reference solution gives the SAME answer "
-                            f"for every one of them ({only[:60]!r}). The family therefore "
-                            f"tests a single situation {len(distinct_inputs)} times.\n"
-                            f"Re-read the family structure and realise it in several "
-                            f"genuinely different ways (different block/letters, parity, "
-                            f"positions, counts) so that different files lead to different "
-                            f"answers. Do NOT fall back to the most trivial instance (e.g. "
-                            f"one repeated character) — that is usually what collapses the "
-                            f"answer."
-                        )
-                        _log(verbose, f"    [spec {spec_repairs}/{MAX_SPEC_REPAIRS}] "
-                                      f"suy biến đáp án: {len(distinct_inputs)} tệp đều ra "
-                                      f"{only[:30]!r}")
-                        continue
-
+            _log(verbose, f"    [LLM lỗi] {e}")
             break
-        except RuntimeError as e:
-            error_context = f"[Failed on TEST_INDEX={len(generated_inputs)}] " + str(e)[:1500]
-            error_history.append(str(e)[:200].replace("\n", " "))
+        if log_dir is not None:
+            log_dir.mkdir(parents=True, exist_ok=True)
+            (log_dir / f"{log_prefix}round{it}.txt").write_text(resp, encoding="utf-8")
+        code = extract_tag(resp, "generator_cpp")
+        commands, cmd_errors = parse_commands(extract_tag(resp, "commands") or "")
+        if code and "registerGen" not in code:
+            # LLM gửi đoạn vá ("chỉ thay nhánh X") thay vì chương trình — biên
+            # dịch chắc chắn hỏng, báo thẳng thay vì tốn một lần chạy judge.
+            code = None
+        if not code or not commands:
+            fb = ("Your answer must contain a <generator_cpp> block with the COMPLETE C++ "
+                  "program (includes, registerGen, every -type branch — not a diff or a "
+                  "fragment) and a <commands> block with lines like `./gen -type <id> -n 10`.")
+            if cmd_errors:
+                fb += "\nRejected command lines:\n" + "\n".join(cmd_errors[:10])
+            _log(verbose, f"    [vòng {it}/{MAX_THEME_ITERS}] thiếu "
+                          f"{'generator' if not code else 'lệnh'} ({len(resp)} ký tự phản hồi)")
+        else:
+            att = _evaluate_theme(code, commands, active, validator_code,
+                                  oracle_code, language_id, multi_test,
+                                  capability.get("_answer_bounds"))
+            att.analysis = extract_tag(resp, "analysis") or ""
+            # Lệnh bị loại (trùng, ký tự shell) chỉ kèm theo khi còn lỗi khác: các
+            # lệnh còn lại đã đủ test thì không đáng tốn thêm một vòng LLM.
+            if cmd_errors and att.feedback:
+                att.feedback = ("Rejected command lines:\n" + "\n".join(cmd_errors[:10])
+                                + "\n\n" + att.feedback)
+            clean, total = att.score()
+            _log(verbose, f"    [vòng {it}/{MAX_THEME_ITERS}] {len(commands)} lệnh → "
+                          f"{total} test hợp lệ, {clean}/{len(active)} case đạt")
+            if not att.feedback:
+                best = att                  # đạt hoàn toàn — luôn thắng
+                break
+            if best is None or att.score() > best.score():
+                best = att
+            fb = att.feedback
+            _log(verbose, f"      {fb.splitlines()[0][:150]}")
 
-            sig = _error_signature(str(e))
-            if _is_validator_failure(str(e)):
-                signature_count[sig] = signature_count.get(sig, 0) + 1
-                tag = f"validator {signature_count[sig]}/{STUCK_THRESHOLD}"
-            else:
-                generator_crashes += 1
-                tag = f"gen-crash {generator_crashes}"
-            # Nhãn cho biết lỗi thuộc loại nào và đang đếm tới đâu; `lượt` là ngân
-            # sách sửa chung. range(max_repair + 1) chạy max_repair+1 lượt nên mẫu
-            # số phải là max_repair+1 — trước đây in "[repair 11/10]" trông như lỗi.
-            _log(verbose, f"    [{tag} | lượt {attempt + 1}/{max_repair + 1}] "
-                          f"{_error_headline(str(e))}")
+            # Case bị validator từ chối CÙNG một lỗi nhiều vòng liền → bỏ case đó.
+            for tid in list(stuck):
+                if tid not in att.rejections:
+                    stuck.pop(tid)
+            for tid, sigs in att.rejections.items():
+                counts = stuck.setdefault(tid, {})
+                for sig in set(sigs):
+                    counts[sig] = counts.get(sig, 0) + 1
+                for sig in list(counts):
+                    if sig not in sigs:
+                        counts.pop(sig)
+                if counts and max(counts.values()) >= STUCK_THRESHOLD and len(active) > 1:
+                    active = [c for c in active if c.tid != tid]
+                    _log(verbose, f"    [bỏ case] `{tid}`: validator từ chối cùng một lỗi "
+                                  f"{STUCK_THRESHOLD} vòng liền — đặc tả nhiều khả năng mâu "
+                                  f"thuẫn với đề")
+                    fb += (f"\n\nType `{tid}` has been DROPPED (it keeps violating the same "
+                           f"constraint); remove its commands.")
+        # Phản tư: LLM thấy lại câu trả lời của mình + phản hồi; chỉ giữ lượt gần
+        # nhất để hội thoại không phình theo số vòng.
+        messages = [messages[0], {"role": "assistant", "content": resp},
+                    {"role": "user", "content": fb + "\n\nAnswer again in the same format."}]
 
-            # Bỏ cuộc SỚM chỉ áp dụng cho VALIDATOR TỪ CHỐI, không áp dụng cho
-            # generator crash.
-            #
-            # Hai loại lỗi này khác hẳn nhau về khả năng cứu chữa:
-            #   * validator từ chối lặp lại  -> kế hoạch đòi đầu vào mà đề CẤM.
-            #     Không mã nguồn nào thoả được cả hai bên, nên sửa tiếp là đốt
-            #     lượt vô ích; dừng ở lần thứ 5 là đúng.
-            #   * generator crash (traceback) -> chỉ là BUG trong mã bộ sinh
-            #     (thiếu biến, sai chỉ số, assert hụt). Mô hình hoàn toàn có thể
-            #     sửa được, nên phải cho nó dùng HẾT ngân sách repair thay vì cắt
-            #     ở lần thứ 5.
-            if signature_count.get(sig, 0) >= STUCK_THRESHOLD:
-                _log(verbose,
-                     f"    [bỏ cuộc] validator từ chối cùng một lỗi {signature_count[sig]} "
-                     f"lần — đặc tả họ kiểm thử nhiều khả năng MÂU THUẪN với đề bài "
-                     f"(kế hoạch đòi hỏi đầu vào mà đề cấm). Sửa generator vô ích.")
-                return None
+    if best is None:
+        return None
+    if best.feedback:
+        _log(verbose, f"    [chưa hoàn hảo] dùng lần thử tốt nhất: "
+                      f"{best.score()[0]}/{len(cases)} case đạt, {best.score()[1]} test")
 
-            if attempt == max_repair:
-                return None
+    entries = []
+    for c in cases:
+        run = best.runs.get(c.tid)
+        if not run or not run.inputs:
+            _log(verbose, f"    [bỏ] {c.tid}: không có test hợp lệ")
             continue
+        eval_result = None
+        if solver_pool:
+            try:
+                eval_result = evaluate_testcase_multi(run.inputs, run.outputs, solver_pool)
+                m = eval_result["metrics"]
+                _log(verbose, f"    [eval {c.tid}] kill_rate={m['kill_rate']:.2f}  "
+                              f"killed={m['killed']}")
+            except Exception as e:
+                _log(verbose, f"    [eval error] {e}")
+        entries.append((c, run, _make_entry(c, run, eval_result)))
+    return {"code": best.code, "analysis": best.analysis, "entries": entries}
 
-    # Khử trùng lặp TRƯỚC khi chạy oracle: một tệp trùng y hệt tệp trước không
-    # kiểm tra thêm được gì, nhưng vẫn tốn một lần chạy oracle lúc sinh và một
-    # lần chấm cho MỖI bài nộp lúc benchmark. Giữ thứ tự xuất hiện đầu tiên.
-    seen: set[str] = set()
-    deduped = []
-    for inp in generated_inputs:
-        if inp not in seen:
-            seen.add(inp)
-            deduped.append(inp)
-    dropped = len(generated_inputs) - len(deduped)
-    if dropped:
-        _log(verbose, f"    [dedupe] bỏ {dropped}/{len(generated_inputs)} tệp trùng lặp, "
-                      f"còn {len(deduped)}")
-    generated_inputs = deduped
 
-    # Thực thi oracle
-    oracle_outputs = []
-    total_time = 0.0
-    for full_input in generated_inputs:
-        oracle_res = run_oracle(oracle_code, language_id, full_input)
-        if not oracle_res["ok"]:
-            _log(verbose, f"    [oracle error] {oracle_res['status']}")
-            if oracle_res.get("stderr"):
-                _log(verbose, f"      {oracle_res['stderr'][:200]}")
-            return None
-        oracle_outputs.append(oracle_res["stdout"])
-        total_time += oracle_res.get("time", 0.0)
+def _family_dirname(case: _Case) -> str:
+    return f"{case.idx:02d}_{_slug(name_of(case.family))}"
 
-    # Giờ đã có đáp án oracle, tính lại để lấy answer_line_ratio: tỷ lệ này cho
-    # biết một lời giải chỉ in hằng số có qua được tệp này không.
-    intra = intra_case_diversity(generated_inputs, oracle_outputs,
-                                 capability.get("multi_test_case", False))
 
-    # Lưu các tạo phẩm (artefacts) của trường hợp kiểm thử (sử dụng compiled_family để _audit.json chứa đặc tả đã được bổ sung)
-    family_dir = cat_dir / f"{idx:02d}_{_slug(name)}"
-    save_synthesis_multi(gen_result, family_dir, compiled_family, generated_inputs, oracle_outputs)
+ORACLE_OUTPUT_KEEP = 2000
 
-    # Giai đoạn 5 — Đánh giá đa bộ giải (tùy chọn)
-    eval_result = None
-    if solver_pool:
-        try:
-            eval_result = evaluate_testcase_multi(generated_inputs, oracle_outputs, solver_pool)
-            save_evaluation(eval_result, family_dir)
-            m = eval_result["metrics"]
-            _log(verbose,
-                 f"    [eval] kill_rate={m['kill_rate']:.2f}  "
-                 f"disagreement={m['solver_disagreement']:.2f}  "
-                 f"killed={m['killed']}")
-        except Exception as e:
-            _log(verbose, f"    [eval error] {e}")
 
-    total_size = sum(len(inp) for inp in generated_inputs)
-    total_lines = sum(out.count("\n") for out in oracle_outputs)
-    _log(verbose,
-         f"    -> saved {family_dir.name}  "
-         f"({len(generated_inputs)} files"
-         + (f" [bỏ {dropped} trùng]" if dropped else "")
-         + f", {total_size} bytes in, {total_lines} lines out, "
-           f"{total_time:.3f}s)")
-    if diversity.get("degenerate"):
-        _log(verbose, f"       [GATE] {diversity['reason']} — họ này thực chất chỉ có 1 test")
+def _short_output(out: str) -> str:
+    """Output oracle cho summary.json: đáp án dài (cỡ MB) thay bằng băm — summary.json
+    từng phình tới 200 MB/bài vì nhúng nguyên output. Phân bố đáp án vẫn đếm đúng."""
+    if len(out) <= ORACLE_OUTPUT_KEEP:
+        return out
+    from pipelines.consensus import token_digest
+    return f"<{len(out)} bytes sha256:{token_digest(out)}>"
 
+
+def _make_entry(case: _Case, run: _CaseRun, eval_result: dict | None) -> dict:
+    family = case.family
     entry = {
         "theme": family.get("theme", "freeform"),
         "case": family.get("case", ""),
         "taxonomy_key": family.get("taxonomy_key", ""),
         "priority": family.get("priority", ""),
         "scale": family.get("scale", ""),
-        "name": name,
-        "dir": str(family_dir),
-        "input_bytes": total_size,
-        "output_lines": total_lines,
-        "oracle_time": total_time,
-        "oracle_memory": oracle_res["memory"] if oracle_res else 0,
-        "oracle_output": oracle_outputs[0] if oracle_outputs else "",  # for output distribution analysis
-        "target_answer": family.get("target_answer", ""),  # declared target
-        "single_instance": single_instance,
-        "uniform_values": uniform_values,
-        "input_diversity": diversity,
-        "subcase_shortfall": shortfall,
-        "generator_randomness": static,
-        "intra_case_diversity": intra,
+        "name": name_of(family),
+        "type": case.tid,
+        "commands": ["./gen " + " ".join(c) for c in run.commands],
+        "dir": "",
+        "input_bytes": sum(len(x) for x in run.inputs),
+        "output_lines": sum(o.count("\n") for o in run.outputs),
+        "oracle_time": run.oracle_time,
+        "oracle_memory": run.oracle_memory,
+        "oracle_output": _short_output(run.outputs[0] if run.outputs else ""),  # phân tích phân bố đáp án
+        "target_answer": family.get("target_answer", ""),
+        "single_instance": case.single_instance,
+        "uniform_values": case.uniform_values,
+        "input_diversity": run.diversity,
+        "subcase_shortfall": run.shortfall,
+        "intra_case_diversity": run.intra,
+        "open_problems": run.problems,
     }
     if eval_result:
         entry["metrics"] = eval_result["metrics"]
+        entry["_eval"] = eval_result
     return entry
+
+
+def _save_theme(theme_dir: Path, result: dict, verbose: bool) -> list[dict]:
+    """Ghi generator + commands của chủ đề và test của từng case. Trả các entry."""
+    entries = result["entries"]
+    save_theme_generator(theme_dir, result["code"],
+                         {c.tid: run.commands for c, run, _ in entries}, result["analysis"])
+    saved = []
+    for case, run, entry in entries:
+        family_dir = theme_dir / _family_dirname(case)
+        shutil.rmtree(family_dir, ignore_errors=True)
+        save_family_tests(family_dir, case.spec, case.tid,
+                          run.commands, run.inputs, run.outputs)
+        if ev := entry.pop("_eval", None):
+            save_evaluation(ev, family_dir)
+        entry["dir"] = str(family_dir)
+        _log(verbose, f"    -> {theme_dir.name}/{family_dir.name}  ({len(run.inputs)} test"
+                      + (f", bỏ {run.dropped_dupes} trùng" if run.dropped_dupes else "")
+                      + f", {entry['input_bytes']} bytes in, {entry['oracle_time']:.3f}s oracle)")
+        saved.append(entry)
+    return saved
+
+
+def _theme_new_kills(result: dict | None, trivial_labels: list[str],
+                     already_killed: set[str]) -> set[str]:
+    """Các lời giải sai THẬT mà chủ đề này bắt thêm được (so với các chủ đề trước)."""
+    if not result:
+        return set()
+    kills: set[str] = set()
+    for _, _, entry in result["entries"]:
+        kills |= set(killed_labels(entry))
+    return kills - set(trivial_labels) - already_killed
+
 
 # --------------------------------------------------------------------------- #
 # Bộ điều phối chính
@@ -651,8 +558,11 @@ def generate_judge(
     Quy trình đầy đủ gồm 3 giai đoạn:
       PROMPT1 → phân tích năng lực (capability analysis)
       PROMPT2 → kế hoạch kiểm thử (dương tính / âm tính / hiệu năng)
-      PROMPT3 → bộ sinh + bộ kiểm định cho từng họ trường hợp kiểm thử
+      Validator Agent → MỘT validator testlib (C++), giám sát bằng test mẫu
+      Generator Agent → MỘT generator testlib cho MỖI CHỦ ĐỀ; mỗi case của chủ
+                        đề là một nhánh `-type`, test sinh bằng lệnh cmd
       + thực thi oracle + đánh giá đa bộ giải (tùy chọn)
+    Mọi chương trình chạy trên máy chấm local (container tcgen-judge).
 
     solver_pool (tùy chọn, Giai đoạn 5):
       [{"code": "...", "language_id": 71, "label": "brute_force"}, ...]
@@ -660,9 +570,9 @@ def generate_judge(
     Bố cục đầu ra:
       out_dir/capability.json
       out_dir/test_plan.json
-      out_dir/positive/<i>_<name>/input.txt + output.txt + _generator.py + ...
-      out_dir/negative/...
-      out_dir/performance/...
+      out_dir/_validator.cpp
+      out_dir/<chủ đề>/_generator.cpp + commands.txt + _analysis.txt
+      out_dir/<chủ đề>/<i>_<case>/input_k.txt + output_k.txt + _audit.json
       out_dir/summary.json
     """
     out = Path(out_dir)
@@ -695,6 +605,9 @@ def generate_judge(
     # (1109_B) và validator từ chối 5 lần liên tiếp. Gắn vào capability để
     # compile_dsl chuyển thành ràng buộc cứng trong spec của MỌI family.
     capability["_guarantees"] = list(constraints.get("guarantees") or [])
+    capability["_answer_bounds"] = list(constraints.get("answer_bounds") or [])
+    if capability["_answer_bounds"]:
+        _log(verbose, f"  answer bounds: {[(b.get('min'), b.get('max'), b.get('exempt')) for b in capability['_answer_bounds']]}")
     save_capability(capability, out)
     _log(verbose, f"  algorithms : {capability.get('required_algorithms', [])}")
     if cx := capability.get("complexity_expectations"):
@@ -706,9 +619,9 @@ def generate_judge(
         if deriv := oc.get("derivation"):
             _log(verbose, f"               why: {deriv}")
         for t in cx.get("tle", []):
-            _log(verbose, f"               TLE {t['label']:<12} ~{t['est_ops_str']} ops  {t.get('reason', '')[:60]}")
+            _log(verbose, f"               TLE {t['label']:<12} ~{t.get('est_ops_str', '?')} ops  {t.get('reason', '')[:60]}")
         for t in cx.get("borderline", []):
-            _log(verbose, f"               [borderline] {t['label']} ~{t['est_ops_str']} ops")
+            _log(verbose, f"               [borderline] {t['label']} ~{t.get('est_ops_str', '?')} ops")
         for w in cx.get("warnings", []):
             _log(verbose, f"               [warn] {w}")
     if ans := capability.get("answer_space", {}):
@@ -743,8 +656,12 @@ def generate_judge(
     _log(verbose, "=" * 60)
     validator_code = build_validator(capability, problem_statement, verbose=verbose,
                                      constraints=constraints)
-    (out / "_validator.py").write_text(validator_code, encoding="utf-8")
-    _log(verbose, f"  Validator saved to {out / '_validator.py'}")
+    if not validator_code:
+        # Không có validator thì generator không bị giám sát gì cả — test sai
+        # định dạng hay vượt ràng buộc sẽ lọt thẳng vào bộ test. Dừng ở đây.
+        raise RuntimeError("không dựng được validator testlib chấp nhận các test mẫu")
+    (out / "_validator.cpp").write_text(validator_code, encoding="utf-8", newline="\n")
+    _log(verbose, f"  Validator saved to {out / '_validator.cpp'}")
 
     # ---- Phase 0.4: Problem-specific hidden patterns ----
     # Chạy SAU validator vì prompt đọc validator như nguồn "hợp lệ" có thẩm quyền.
@@ -832,99 +749,93 @@ def generate_judge(
 
     _log(verbose, f"\n-- {len(families_all)} family qua {len(by_theme_count)} chủ đề: "
                   f"{by_theme_count} --")
+    # MỘT generator cho MỖI CHỦ ĐỀ: gom các family theo `theme` (giữ thứ tự xuất
+    # hiện), mỗi family là một nhánh `-type` của generator chủ đề đó.
+    themes: dict[str, list[_Case]] = {}
     for i, family in enumerate(families_all):
-        # Thư mục chia theo CHỦ ĐỀ taxonomy thay vì positive/negative/performance:
-        # bench_out/<ID>/geometry/00_collinear/ mang nhiều thông tin hơn hẳn.
-        cat_dir = out / family.get("theme", "freeform")
-        cat_dir.mkdir(parents=True, exist_ok=True)
-        # MỘT family lỗi KHÔNG được kéo sập cả bài. Trước đây một exception ở
-        # _process_family (ví dụ compile_dsl gặp trường list) làm chết toàn bộ
-        # generate_judge SAU KHI đã sinh xong hàng chục family — test nằm trên đĩa
-        # nhưng bài không bao giờ tới bước chấm. Nuốt lỗi từng family, bỏ qua và đi
-        # tiếp; các family còn lại vẫn dùng được.
+        spec = compile_dsl(family, capability)
+        theme = family.get("theme", "freeform")
+        cases = themes.setdefault(theme, [])
+        k = max(1, files_per_family)
+        # Family `small` rẻ cả lúc sinh lẫn lúc chấm (vài byte mỗi tệp), và giá trị
+        # của nó nằm ở việc phủ NHIỀU cấu trúc nhỏ khác nhau — một tệp không đủ.
+        if family.get("scale") == "small":
+            k = max(k, SMALL_SCALE_FILES)
+        cases.append(_Case(
+            idx=i, family=family, spec=spec,
+            tid=type_id(family.get("case") or name_of(family), {c.tid for c in cases}),
+            k=k,
+            # Không gian input hợp lệ chỉ là MỘT điểm ("mọi giá trị ở cực đại",
+            # "lưới 1×1") — đòi K test khác nhau là đòi điều bất khả thi.
+            single_instance=is_single_instance(family.get("taxonomy_key", "")),
+            # Giá trị giống nhau TRONG một tệp chính là yêu cầu của case.
+            uniform_values=has_uniform_values(family.get("taxonomy_key", "")),
+        ))
+
+    for theme, cases in themes.items():
+        # Thư mục chia theo CHỦ ĐỀ taxonomy: bench_out/<ID>/<chủ đề>/_generator.cpp,
+        # commands.txt và mỗi case một thư mục con chứa test của nó.
+        theme_dir = out / theme
+        _log(verbose, f"\n  [chủ đề {theme}] {len(cases)} case: {[c.tid for c in cases]}")
+        # MỘT chủ đề lỗi KHÔNG được kéo sập cả bài: nuốt lỗi, bỏ qua, đi tiếp —
+        # các chủ đề còn lại vẫn dùng được.
         try:
-            entry = _process_family(
-                family, i, problem_statement,
-                oracle_code, language_id, oracle_lang,
-                cat_dir, effective_pool,
-                capability, validator_code, verbose,
-                files_per_family=files_per_family,
-            )
+            result = _process_theme(
+                theme, cases, problem_statement, oracle_code, language_id, oracle_lang,
+                effective_pool, capability, validator_code, verbose,
+                log_dir=theme_dir / "_llm")
+        except MemoryError:
+            # Thiếu RAM là lỗi của MÁY, không phải của chủ đề: bỏ qua sẽ cho ra bộ test
+            # thiếu mà vẫn ghi nhận là kết quả của phương pháp. Ném lên để cả bài được
+            # sinh lại ở lượt sau (run_benchmark không đánh dấu bài lỗi tài nguyên).
+            raise
         except Exception as e:
-            _log(verbose, f"    [family lỗi] {family.get('name', i)}: "
-                          f"{type(e).__name__}: {e} — bỏ qua family này")
+            _log(verbose, f"    [chủ đề lỗi] {theme}: {type(e).__name__}: {e} — bỏ qua")
             continue
-        if entry:
+        if not result or not result["entries"]:
+            _log(verbose, f"    [chủ đề {theme}] không sinh được test nào")
+            continue
+        for _, _, entry in result["entries"]:
             entry["trivial_labels"] = trivial_labels
 
-        # ---- Vòng phản hồi kill-rate ----
-        # Đa dạng không phải sức mạnh: năm tệp khác nhau nhưng đều là tam giác
-        # nhỏ thì vẫn không giết được lời giải sai nào. Nếu một họ đối kháng
-        # không loại được bộ giải nào trong pool, sinh lại đúng một lần với
-        # phản hồi cụ thể. Family positive được miễn — nhiệm vụ của nó là xác
-        # nhận tính đúng đắn, không phải giết ai.
-        # Phải đo trên lời giải sai THẬT, loại các trivial solver ra. Chúng
-        # được tiêm vào pool nên `kill_rate` gần như không bao giờ bằng 0;
-        # một family chỉ giết được bộ in hằng số vẫn trông "ổn" trong khi nó
-        # chẳng phân biệt được lời giải nào có thuật toán thực sự.
-        # Đo ĐÓNG GÓP BIÊN, không phải kill-rate tuyệt đối. Một family giết
-        # đúng những lời giải mà các family trước đã giết thì không thêm được
-        # gì cho bộ test, dù kill-rate của nó trông đẹp. Đo trên 1017_E: 6
-        # family giết tổng cộng chỉ 4 lời giải riêng biệt, trong đó 2 cái bị
-        # 4/6 family giết trùng nhau.
-        killed_now = set(killed_labels(entry)) - set(trivial_labels) if entry else set()
-        new_kills = killed_now - already_killed
-        # KHÔNG miễn trừ family positive nữa. Miễn trừ dựa trên giả định rằng
-        # "positive chỉ để xác nhận tính đúng đắn nên không cần giết ai" —
-        # nhưng một family positive ở quy mô cực đại vẫn loại được lời giải
-        # quá chậm, và đo được thì cả 4 family positive đều đóng góp biên = 0
-        # trong khi không cái nào từng được sinh lại.
-        if entry and real_pool_size and not new_kills:
-            reason = ("không giết được lời giải sai nào"
-                      if not killed_now else
-                      f"chỉ giết lại {len(killed_now)} lời giải mà family trước đã bắt")
-            _log(verbose, f"    [đóng góp biên = 0] {reason} — sinh lại với phản hồi")
-            retry = _process_family(
-                family, i, problem_statement,
-                oracle_code, language_id, oracle_lang,
-                cat_dir, effective_pool,
-                capability, validator_code, verbose,
-                files_per_family=files_per_family,
-                feedback=(
-                    f"THIS FAMILY ADDS NOTHING. The previous generator for "
-                    f"'{name_of(family)}' produced valid input that either every "
-                    f"candidate solution answered correctly, or that only caught "
-                    f"solutions ALREADY caught by earlier families "
-                    f"({sorted(already_killed) or 'none yet'}). Either way it "
-                    f"contributes no new discriminating power.\n"
-                    f"The family targets: {family.get('targets') or family.get('purpose', '')}\n"
-                    f"Make the input genuinely hard along THAT axis. Concretely: "
-                    f"push sizes toward the legal maximum, drive values to the "
-                    f"extremes of their range, and build the DEGENERATE "
-                    f"configuration the target describes (collinear/duplicate/"
-                    f"boundary/overflow-inducing) rather than a small generic "
-                    f"instance. A tiny well-behaved input never separates a "
-                    f"correct solution from a wrong one."
-                ),
-            )
-            # Sinh lại KHÔNG bảo đảm tốt hơn — đã quan sát bản mới vừa không
-            # giết thêm được ai vừa suy biến thành 5 tệp giống hệt nhau. Chỉ
-            # thay khi thực sự tốt hơn, nếu không giữ nguyên bản cũ.
-            retry_new = (set(killed_labels(retry)) - set(trivial_labels) - already_killed) if retry else set()
-            if retry and (retry_new or
-                          entry_quality(retry, trivial_labels) > entry_quality(entry, trivial_labels)):
-                kills = len(retry_new)
-                # Nói đúng lý do thay: `entry_quality` còn phân định hoà bằng
-                # tính suy biến và kích thước, nên "tốt hơn" không đồng nghĩa
-                # với "giết được thêm ai".
-                why = (f"bắt thêm {kills} lời giải MỚI" if kills
-                       else "không bắt thêm ai mới, chỉ hơn về đa dạng/kích thước")
-                _log(verbose, f"    [sinh lại] nhận bản mới — {why}")
-                entry = retry
-            else:
-                _log(verbose, "    [sinh lại] bản mới không tốt hơn — giữ bản cũ")
+        # ---- Vòng phản hồi kill-rate (chỉ khi chấm xen kẽ) ----
+        # Đo ĐÓNG GÓP BIÊN trên lời giải sai THẬT (bỏ trivial solver): case nào
+        # không bắt thêm được ai so với các chủ đề trước thì cả generator chủ đề
+        # được sinh lại MỘT lần với phản hồi nêu đúng các case đó. Bản mới chỉ
+        # được nhận khi bắt thêm được nhiều lời giải hơn.
+        if real_pool_size:
+            weak = [c.family for c, _, e in result["entries"]
+                    if not (set(killed_labels(e)) - set(trivial_labels) - already_killed)]
+            if weak:
+                _log(verbose, f"    [đóng góp biên = 0] {[name_of(f) for f in weak]} — "
+                              f"sinh lại chủ đề với phản hồi")
+                retry = _process_theme(
+                    theme, cases, problem_statement, oracle_code, language_id, oracle_lang,
+                    effective_pool, capability, validator_code, verbose,
+                    log_dir=theme_dir / "_llm", log_prefix="retry_",
+                    feedback=(
+                        "PREVIOUS ATTEMPT ADDED NOTHING for these types: "
+                        + ", ".join(f"`{c.tid}` (targets: {c.family.get('targets') or c.family.get('purpose', '')})"
+                                    for c in cases if c.family in weak)
+                        + f". Their tests were valid but every candidate solution answered them "
+                          f"correctly, or they only caught solutions already caught elsewhere "
+                          f"({sorted(already_killed) or 'none yet'}). Make those types genuinely "
+                          f"hard along their target axis: push sizes toward the legal maximum, "
+                          f"drive values to the extremes, and build the DEGENERATE configuration "
+                          f"the target describes rather than a small generic instance."),
+                )
+                old_gain = _theme_new_kills(result, trivial_labels, already_killed)
+                new_gain = _theme_new_kills(retry, trivial_labels, already_killed)
+                if retry and retry["entries"] and len(new_gain) > len(old_gain):
+                    _log(verbose, f"    [sinh lại] nhận bản mới — bắt thêm "
+                                  f"{len(new_gain) - len(old_gain)} lời giải")
+                    for _, _, entry in retry["entries"]:
+                        entry["trivial_labels"] = trivial_labels
+                    result = retry
+                else:
+                    _log(verbose, "    [sinh lại] bản mới không tốt hơn — giữ bản cũ")
 
-        if entry:
+        for entry in _save_theme(theme_dir, result, verbose):
             gained = set(killed_labels(entry)) - set(trivial_labels) - already_killed
             already_killed |= set(killed_labels(entry)) - set(trivial_labels)
             entry["marginal_kills"] = sorted(gained)
@@ -989,7 +900,7 @@ def generate_judge(
                           "Chấp nhận được nếu family cố ý ép về một target_answer.")
         if deg := dprof["degenerate_families"]:
             _log(verbose, f"  [GATE] {len(deg)} family sinh ra các tệp GIỐNG HỆT NHAU: {deg}")
-            _log(verbose, "         Bộ sinh phớt lờ TEST_INDEX — mỗi family này thực chất chỉ có 1 test.")
+            _log(verbose, "         Mọi lệnh của case sinh cùng một test — mỗi family này thực chất chỉ có 1 test.")
         if part := dprof["partial_duplicate_families"]:
             _log(verbose, f"  [GATE] {len(part)} family có tệp trùng lặp một phần: {part}")
 
